@@ -1,0 +1,530 @@
+openapi: 3.1.0
+info:
+  title: Fabrikam Connect - Client Order API
+  version: 1.4.0
+  summary: The API each Fabrikam Logistics client exposes so Fabrikam's warehouses can pull orders and report shipments.
+  description: |
+    Fabrikam Logistics is a **fictional** third-party logistics (3PL) provider. This contract is
+    sample data for the ERP Integrator project; no real company, person or system is described.
+
+    ## How the integration works
+    Fabrikam's warehouse management system (WMS) **calls the client** (you). You host this API.
+
+    1. **Pull.** Every 5 minutes Fabrikam calls `GET /orders?status=ready` and imports every
+       order it hasn't seen yet. "Ready" means released for shipping and not yet acknowledged
+       by Fabrikam.
+    2. **Acknowledge.** When an order is accepted into the WMS, Fabrikam calls
+       `POST /orders/{orderNumber}/acknowledgement` with its own order ID. From then on the
+       order must no longer appear in the ready list.
+    3. **Ship.** When some or all of an order leaves the warehouse, Fabrikam calls
+       `POST /orders/{orderNumber}/shipments` with the carrier, packages, tracking numbers and
+       the quantities shipped per line.
+
+    ## Requirements for every client
+    - **Authentication.** You issue Fabrikam an API key; Fabrikam sends it in the
+      `X-Fabrikam-Api-Key` header on every call. Support two active keys at once so keys can
+      be rotated without downtime (Fabrikam rotates every 90 days).
+    - **Idempotency.** Every `POST` carries an `Idempotency-Key` header (a UUID). On timeouts,
+      connection errors and 5xx responses, Fabrikam retries up to 5 times over 30 minutes with
+      the **same** key. A repeated key must return the original response and must not repeat
+      side effects. Keep keys for at least 24 hours.
+    - **Latency.** Respond within 10 seconds. Fabrikam treats slower responses as timeouts.
+    - **Errors.** Use RFC 9457 problem details (`application/problem+json`) for every 4xx/5xx.
+    - **Formats.** Timestamps are RFC 3339 in UTC. Dates are `YYYY-MM-DD`. Quantities are
+      decimals in the order line's unit of measure.
+    - **Forward compatibility.** Fabrikam adds optional fields in minor versions. Ignore
+      request fields you don't recognize; don't reject the call.
+    - **Partial shipments.** Fabrikam may ship an order in more than one shipment when the
+      order allows it (`allowPartialShipment`). When it doesn't, Fabrikam waits until it can
+      ship everything.
+    - **Service level.** `serviceLevel` tells the warehouse how fast to ship. If your system
+      has no equivalent, send `STANDARD`.
+    - **Certification.** Before go-live, Fabrikam runs the scenarios listed under
+      `x-fabrikam-certification` against your test endpoint.
+  contact:
+    name: Fabrikam Logistics client integrations (fictional)
+    email: integrations@fabrikam.example
+servers:
+  - url: https://{clientHost}/fabrikam/v1
+    description: Hosted by the client. Fabrikam is the caller.
+    variables:
+      clientHost:
+        default: integrations.cronus.example
+tags:
+  - name: orders
+    description: Orders Fabrikam fulfils on the client's behalf.
+  - name: shipments
+    description: Shipment confirmations from the Fabrikam warehouse.
+security:
+  - fabrikamApiKey: []
+
+paths:
+  /orders:
+    get:
+      operationId: listReadyOrders
+      tags: [orders]
+      summary: List orders ready for Fabrikam to fulfil
+      description: |
+        Returns orders that are released for shipping and not yet acknowledged by Fabrikam,
+        oldest order date first. Line quantities are the quantities still to ship.
+      parameters:
+        - name: status
+          in: query
+          required: true
+          description: Only `ready` is supported in v1.
+          schema:
+            type: string
+            enum: [ready]
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque cursor from a previous page's `nextCursor`.
+          schema:
+            type: string
+            maxLength: 512
+      responses:
+        "200":
+          description: A page of ready orders.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderPage"
+              examples:
+                onePage:
+                  $ref: "#/components/examples/OrderPageExample"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /orders/{orderNumber}/acknowledgement:
+    post:
+      operationId: acknowledgeOrder
+      tags: [orders]
+      summary: Record Fabrikam's order ID against the client's order
+      description: |
+        Called once Fabrikam has accepted the order into its WMS. Store `fabrikamOrderId` on
+        the order so both sides can reference it, and stop returning the order from
+        `GET /orders?status=ready`.
+
+        Acknowledging again with the **same** `fabrikamOrderId` is a no-op that returns 200.
+        Acknowledging with a **different** `fabrikamOrderId` must be rejected with 409.
+      parameters:
+        - $ref: "#/components/parameters/OrderNumber"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Acknowledgement"
+            examples:
+              ack:
+                value:
+                  fabrikamOrderId: FAB-2026-004211
+                  warehouseCode: ATL1
+                  receivedAt: "2026-12-14T15:04:05Z"
+      responses:
+        "200":
+          description: Acknowledged (or already acknowledged with the same ID).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AcknowledgementResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /orders/{orderNumber}/shipments:
+    post:
+      operationId: confirmShipment
+      tags: [shipments]
+      summary: Confirm that some or all of an order has shipped
+      description: |
+        Record the shipment against the order: the quantities shipped per line, the carrier,
+        and one tracking number per package. The order must have been acknowledged first.
+
+        Reject with 409 if a line's `quantityShipped` exceeds the quantity still to ship, or
+        if the shipment is partial and the order doesn't allow partial shipments.
+      parameters:
+        - $ref: "#/components/parameters/OrderNumber"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ShipmentConfirmation"
+            examples:
+              fullShipment:
+                value:
+                  fabrikamShipmentId: FSH-2026-118204
+                  shippedAt: "2026-12-15T21:30:00Z"
+                  carrier:
+                    code: UPS
+                    service: Ground
+                  packages:
+                    - trackingNumber: 1ZFAB0000000000001
+                      weightLb: 12.5
+                  lines:
+                    - lineNumber: 10000
+                      sku: "1896-S"
+                      quantityShipped: 2
+      responses:
+        "201":
+          description: Shipment recorded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ShipmentResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+components:
+  securitySchemes:
+    fabrikamApiKey:
+      type: apiKey
+      in: header
+      name: X-Fabrikam-Api-Key
+      description: Issued by the client to Fabrikam. Two keys may be active during rotation.
+
+  parameters:
+    OrderNumber:
+      name: orderNumber
+      in: path
+      required: true
+      description: The client's order number, exactly as returned by `GET /orders`.
+      schema:
+        type: string
+        pattern: "^[A-Z0-9-]{1,20}$"
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Unique per logical request. Retries reuse it.
+      schema:
+        type: string
+        format: uuid
+
+  schemas:
+    OrderPage:
+      type: object
+      required: [orders, nextCursor]
+      properties:
+        orders:
+          type: array
+          items:
+            $ref: "#/components/schemas/Order"
+        nextCursor:
+          description: Pass as `cursor` to get the next page; null on the last page.
+          type: [string, "null"]
+
+    Order:
+      type: object
+      required: [orderNumber, orderDate, serviceLevel, allowPartialShipment, customer, shipTo, lines]
+      properties:
+        orderNumber:
+          type: string
+          description: The client's order number.
+        orderDate:
+          type: string
+          format: date
+        requestedDeliveryDate:
+          description: When the customer wants the order delivered, if known.
+          type: [string, "null"]
+          format: date
+        serviceLevel:
+          type: string
+          enum: [STANDARD, EXPEDITED, OVERNIGHT]
+          default: STANDARD
+        allowPartialShipment:
+          type: boolean
+          description: Whether Fabrikam may ship the order in more than one shipment.
+        customer:
+          $ref: "#/components/schemas/Customer"
+        shipTo:
+          $ref: "#/components/schemas/Address"
+        contact:
+          $ref: "#/components/schemas/Contact"
+        lines:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/OrderLine"
+
+    Customer:
+      type: object
+      required: [number, name]
+      properties:
+        number:
+          type: string
+        name:
+          type: string
+
+    Address:
+      type: object
+      required: [name, addressLine1, city, postalCode, country]
+      properties:
+        name:
+          type: string
+          maxLength: 100
+        addressLine1:
+          type: string
+          maxLength: 100
+        addressLine2:
+          type: [string, "null"]
+          maxLength: 50
+        city:
+          type: string
+          maxLength: 30
+        state:
+          type: [string, "null"]
+          description: State or province code, e.g. `GA`.
+          maxLength: 30
+        postalCode:
+          type: string
+          maxLength: 20
+        country:
+          type: string
+          description: ISO 3166-1 alpha-2 country code.
+          pattern: "^[A-Z]{2}$"
+
+    Contact:
+      type: object
+      properties:
+        name:
+          type: [string, "null"]
+        phone:
+          type: [string, "null"]
+        email:
+          type: [string, "null"]
+          format: email
+
+    OrderLine:
+      type: object
+      required: [lineNumber, sku, quantity, unitOfMeasure]
+      properties:
+        lineNumber:
+          type: integer
+          description: The client's line number. Shipments refer to lines by this number.
+        sku:
+          type: string
+          maxLength: 20
+        description:
+          type: [string, "null"]
+        quantity:
+          type: number
+          exclusiveMinimum: 0
+          description: Quantity still to ship, in `unitOfMeasure`.
+        unitOfMeasure:
+          type: string
+          maxLength: 10
+
+    Acknowledgement:
+      type: object
+      required: [fabrikamOrderId, receivedAt]
+      properties:
+        fabrikamOrderId:
+          type: string
+          pattern: "^FAB-[0-9]{4}-[0-9]{6}$"
+        warehouseCode:
+          type: string
+          description: The Fabrikam warehouse that will fulfil the order, e.g. `ATL1`.
+          maxLength: 10
+        receivedAt:
+          type: string
+          format: date-time
+
+    AcknowledgementResult:
+      type: object
+      required: [orderNumber, fabrikamOrderId, status]
+      properties:
+        orderNumber:
+          type: string
+        fabrikamOrderId:
+          type: string
+        status:
+          type: string
+          enum: [acknowledged]
+
+    ShipmentConfirmation:
+      type: object
+      required: [fabrikamShipmentId, shippedAt, carrier, packages, lines]
+      properties:
+        fabrikamShipmentId:
+          type: string
+          pattern: "^FSH-[0-9]{4}-[0-9]{6}$"
+        shippedAt:
+          type: string
+          format: date-time
+        carrier:
+          type: object
+          required: [code]
+          properties:
+            code:
+              type: string
+              enum: [UPS, FEDEX, USPS, DHL, LTL]
+            service:
+              type: [string, "null"]
+              description: The carrier's service name, e.g. `Ground` or `2Day`.
+        packages:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [trackingNumber]
+            properties:
+              trackingNumber:
+                type: string
+                maxLength: 50
+              weightLb:
+                type: [number, "null"]
+                exclusiveMinimum: 0
+        lines:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [lineNumber, sku, quantityShipped]
+            properties:
+              lineNumber:
+                type: integer
+              sku:
+                type: string
+              quantityShipped:
+                type: number
+                exclusiveMinimum: 0
+
+    ShipmentResult:
+      type: object
+      required: [orderNumber, shipmentNumber, fullyShipped]
+      properties:
+        orderNumber:
+          type: string
+        shipmentNumber:
+          type: string
+          description: The client's own shipment document number.
+        fullyShipped:
+          type: boolean
+          description: True when nothing is left to ship on the order.
+
+    Problem:
+      type: object
+      description: RFC 9457 problem details.
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+
+  responses:
+    BadRequest:
+      description: The request is malformed (for example an unsupported `status`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Unauthorized:
+      description: Missing or invalid `X-Fabrikam-Api-Key`.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    NotFound:
+      description: No order with this number.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Conflict:
+      description: The request conflicts with the order's state (see the operation's description).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    ValidationError:
+      description: The body failed validation.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+
+  examples:
+    OrderPageExample:
+      value:
+        orders:
+          - orderNumber: S-ORD101001
+            orderDate: "2026-01-31"
+            requestedDeliveryDate: "2026-03-30"
+            serviceLevel: STANDARD
+            allowPartialShipment: true
+            customer:
+              number: "10000"
+              name: Adatum Corporation
+            shipTo:
+              name: Adatum Corporation
+              addressLine1: 100 Example Avenue
+              addressLine2: null
+              city: Atlanta
+              state: GA
+              postalCode: "31772"
+              country: US
+            contact:
+              name: Receiving desk
+              phone: null
+              email: receiving@adatum.example
+            lines:
+              - lineNumber: 10000
+                sku: "1896-S"
+                description: ATHENS Desk
+                quantity: 2
+                unitOfMeasure: PCS
+        nextCursor: null
+
+x-fabrikam-certification:
+  description: Scenarios Fabrikam runs against the client's test endpoint before go-live.
+  scenarios:
+    - id: CERT-01
+      name: Pull ready orders
+      expect: 200 with at least one order; every line has a sku and a quantity above 0.
+    - id: CERT-02
+      name: Acknowledge an order
+      expect: 200; the order no longer appears in GET /orders?status=ready.
+    - id: CERT-03
+      name: Replay an acknowledgement with the same Idempotency-Key
+      expect: The identical response; the order is acknowledged once.
+    - id: CERT-04
+      name: Acknowledge an order with a different fabrikamOrderId
+      expect: 409 problem+json; the stored ID is unchanged.
+    - id: CERT-05
+      name: Partial shipment, then the rest
+      expect: 201 twice; the second response has fullyShipped true.
+    - id: CERT-06
+      name: Wrong API key
+      expect: 401 problem+json on every operation.
