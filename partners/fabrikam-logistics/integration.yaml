@@ -31,44 +31,46 @@ mappings:
   partner_field: status
   direction: partner_to_erp
   business_central: salesOrders.status
-  transform: Accept only ready; translate to status eq 'Open' and externalDocumentNumber eq ''.
+  transform: Accept only ready; translate it to status eq 'Open' and externalDocumentNumber eq ''. This is a read
+    filter, not a write.
 - operation: listReadyOrders
   partner_field: limit
   direction: partner_to_erp
   business_central: null
-  transform: Adapter page size for eligible orders; integer 1–100, default 50.
+  transform: 'Adapter pagination control: default to 50, accept integers from 1 through 100, and cap emitted eligible
+    orders rather than raw Business Central rows.'
 - operation: listReadyOrders
   partner_field: cursor
   direction: partner_to_erp
   business_central: null
-  transform: Validate the adapter-issued opaque continuation, max 512 characters; never accept a caller-supplied
-    Business Central URL.
+  transform: Validate the opaque continuation token and resume the ready-order scan; no Business Central field is
+    written.
 - operation: listReadyOrders
   partner_field: orders
   direction: erp_to_partner
   business_central: null
-  transform: Assemble the required array from eligible sales order headers and their outstanding Item lines; sort
-    by orderDate ascending.
+  transform: Assemble the response array from eligible salesOrders rows with at least one eligible item line; return
+    an empty array when none qualify.
 - operation: listReadyOrders
   partner_field: orders[].orderNumber
   direction: erp_to_partner
   business_central: salesOrders.number
-  transform: Return verbatim; validate ^[A-Z0-9-]{1,20}$ so the value is usable in POST paths.
+  transform: Return unchanged; ensure the value is usable in both POST paths.
 - operation: listReadyOrders
   partner_field: orders[].orderDate
   direction: erp_to_partner
   business_central: salesOrders.orderDate
-  transform: Serialize as YYYY-MM-DD.
+  transform: Emit YYYY-MM-DD and sort ascending.
 - operation: listReadyOrders
   partner_field: orders[].requestedDeliveryDate
   direction: erp_to_partner
   business_central: salesOrders.requestedDeliveryDate
-  transform: Map 0001-01-01 to null; otherwise serialize as YYYY-MM-DD.
+  transform: Map 0001-01-01 to null; otherwise emit YYYY-MM-DD.
 - operation: listReadyOrders
   partner_field: orders[].serviceLevel
   direction: erp_to_partner
   business_central: null
-  transform: Emit STANDARD; Business Central shipment methods describe delivery terms, not service speed.
+  transform: Emit the contract default STANDARD; do not use shipmentMethodId as a speed indicator.
 - operation: listReadyOrders
   partner_field: orders[].allowPartialShipment
   direction: erp_to_partner
@@ -77,7 +79,7 @@ mappings:
   partner_field: orders[].customer
   direction: erp_to_partner
   business_central: null
-  transform: Assemble the required object from the two order header values; no customer lookup.
+  transform: Assemble the required object from the mapped order-header customer fields.
 - operation: listReadyOrders
   partner_field: orders[].customer.number
   direction: erp_to_partner
@@ -90,67 +92,70 @@ mappings:
   partner_field: orders[].shipTo
   direction: erp_to_partner
   business_central: null
-  transform: Assemble the required object from order ship-to fields.
+  transform: Assemble the required object from mapped ship-to fields on the order header.
 - operation: listReadyOrders
   partner_field: orders[].shipTo.name
   direction: erp_to_partner
   business_central: salesOrders.shipToName
-  transform: Validate max 100 characters.
+  transform: Validate maximum length 100.
 - operation: listReadyOrders
   partner_field: orders[].shipTo.addressLine1
   direction: erp_to_partner
   business_central: salesOrders.shipToAddressLine1
-  transform: Validate max 100 characters.
+  transform: Validate maximum length 100.
 - operation: listReadyOrders
   partner_field: orders[].shipTo.addressLine2
   direction: erp_to_partner
   business_central: salesOrders.shipToAddressLine2
-  transform: Map blank to null; validate max 50 characters when present.
+  transform: Map blank to null; validate maximum length 50.
 - operation: listReadyOrders
   partner_field: orders[].shipTo.city
   direction: erp_to_partner
   business_central: salesOrders.shipToCity
-  transform: Validate max 30 characters.
+  transform: Validate maximum length 30.
 - operation: listReadyOrders
   partner_field: orders[].shipTo.state
   direction: erp_to_partner
   business_central: salesOrders.shipToState
-  transform: Map blank to null; validate max 30 characters when present.
+  transform: Map blank to null; validate maximum length 30.
 - operation: listReadyOrders
   partner_field: orders[].shipTo.postalCode
   direction: erp_to_partner
   business_central: salesOrders.shipToPostCode
-  transform: Validate max 20 characters.
+  transform: Validate maximum length 20.
 - operation: listReadyOrders
   partner_field: orders[].shipTo.country
   direction: erp_to_partner
   business_central: salesOrders.shipToCountry
-  transform: Trim and uppercase; verify ISO 3166-1 alpha-2 membership, not just string length.
+  transform: Normalize known country values to uppercase ISO 3166-1 alpha-2 and validate membership; do not guess
+    an unmapped code.
 - operation: listReadyOrders
   partner_field: orders[].contact
   direction: erp_to_partner
   business_central: null
-  transform: Assemble an optional non-null object; omit when no contact values are available.
+  transform: 'Assemble an object from available mapped contact values; omit the whole property when none are available,
+    never emit contact: null.'
 - operation: listReadyOrders
   partner_field: orders[].contact.name
   direction: erp_to_partner
   business_central: salesOrders.shipToContact
-  transform: Map blank to null.
+  transform: Omit or emit null when blank.
 - operation: listReadyOrders
   partner_field: orders[].contact.phone
   direction: erp_to_partner
   business_central: salesOrders.phoneNumber
-  transform: Map blank to null.
+  transform: Omit or emit null when blank.
 - operation: listReadyOrders
   partner_field: orders[].contact.email
   direction: erp_to_partner
   business_central: salesOrders.email
-  transform: Emit a valid email or null.
+  transform: Emit only a valid email; omit or emit null when unavailable.
 - operation: listReadyOrders
   partner_field: orders[].lines
   direction: erp_to_partner
   business_central: null
-  transform: Assemble a nonempty array of nested Item lines with positive remaining quantities.
+  transform: Assemble from nested salesOrderLines under the order's id; include only Item rows with a positive remaining
+    quantity.
 - operation: listReadyOrders
   partner_field: orders[].lines[].lineNumber
   direction: erp_to_partner
@@ -159,49 +164,49 @@ mappings:
   partner_field: orders[].lines[].sku
   direction: erp_to_partner
   business_central: salesOrderLines.lineObjectNumber
-  transform: Validate max 20 characters; preserve the item identifier.
+  transform: Use the Item line's SKU; validate maximum length 20.
 - operation: listReadyOrders
   partner_field: orders[].lines[].description
   direction: erp_to_partner
   business_central: salesOrderLines.description
-  transform: Map blank to null.
+  transform: Omit or emit null when blank.
 - operation: listReadyOrders
   partner_field: orders[].lines[].quantity
   direction: erp_to_partner
   business_central: salesOrderLines.quantity
-  transform: Subtract shippedQuantity using decimal arithmetic; export only positive results in the line unit of
-    measure.
+  transform: Subtract shippedQuantity using decimal arithmetic; emit only positive balances in the order line's
+    unit of measure.
 - operation: listReadyOrders
   partner_field: orders[].lines[].unitOfMeasure
   direction: erp_to_partner
   business_central: salesOrderLines.unitOfMeasureCode
-  transform: Validate max 10 characters; do not convert to a base unit.
+  transform: Validate maximum length 10; no unit conversion.
 - operation: listReadyOrders
   partner_field: nextCursor
   direction: erp_to_partner
   business_central: null
-  transform: Emit an opaque adapter continuation or null if no more eligible orders remain.
+  transform: Build an opaque adapter continuation token from the scan position; emit null on the last eligible page.
 - operation: acknowledgeOrder
   partner_field: orderNumber
   direction: partner_to_erp
   business_central: salesOrders.number
-  transform: Read-only path lookup; resolve the exact order number to its id for the conditional update.
+  transform: Validate the path pattern and look up the order by exact number; use its id for the update.
 - operation: acknowledgeOrder
   partner_field: fabrikamOrderId
   direction: partner_to_erp
   business_central: salesOrders.externalDocumentNumber
-  transform: Validate the FAB pattern and Business Central's 35-character limit; PATCH only if blank, treat equality
-    as a no-op, and reject any other nonblank value.
+  transform: Validate the Fabrikam pattern and Business Central length limit of 35; PATCH only when blank, no-op
+    on an exact match, otherwise return 409.
 - operation: acknowledgeOrder
   partner_field: warehouseCode
   direction: partner_to_erp
   business_central: null
-  transform: Validate max 10 characters; informational metadata, not an ERP write.
+  transform: Validate and handle as informational adapter data; do not update a Business Central warehouse or location.
 - operation: acknowledgeOrder
   partner_field: receivedAt
   direction: partner_to_erp
   business_central: null
-  transform: Validate RFC 3339 UTC; informational metadata, not an ERP write.
+  transform: Validate as an RFC 3339 UTC timestamp; informational only, with no Business Central write.
 - operation: acknowledgeOrder
   partner_field: orderNumber
   direction: erp_to_partner
@@ -210,141 +215,154 @@ mappings:
   partner_field: fabrikamOrderId
   direction: erp_to_partner
   business_central: salesOrders.externalDocumentNumber
-  transform: Return the reference confirmed by the write or by the same-value no-op.
+  transform: Return the ID confirmed by the successful write or matching no-op.
 - operation: acknowledgeOrder
   partner_field: status
   direction: erp_to_partner
-  business_central: null
-  transform: Emit acknowledged after a successful write or same-value no-op; not the Business Central order status.
+  business_central: salesOrders.externalDocumentNumber
+  transform: Emit the literal acknowledged after the reference is stored or verified equal; do not return the Business
+    Central order status.
 - operation: confirmShipment
   partner_field: orderNumber
   direction: partner_to_erp
   business_central: salesOrders.number
-  transform: Read-only path lookup; resolve to id for nested line updates and posting.
+  transform: Validate the path pattern and look up the exact number; use its id for nested lines and the posting
+    action.
 - operation: confirmShipment
   partner_field: fabrikamShipmentId
   direction: partner_to_erp
   business_central: null
-  transform: Validate the FSH pattern; use as a durable business-level deduplication identifier in the adapter.
+  transform: Validate and use as the durable adapter business-level idempotency key; never write it into a Business
+    Central reference field.
 - operation: confirmShipment
   partner_field: shippedAt
   direction: partner_to_erp
   business_central: null
-  transform: Validate RFC 3339 UTC; informational metadata, not a Business Central posting date.
+  transform: Validate as an RFC 3339 UTC timestamp; informational only, not a Business Central posting or shipment
+    date.
 - operation: confirmShipment
   partner_field: carrier
   direction: partner_to_erp
   business_central: null
-  transform: Validate the required object; storage of its members depends on the carrier and tracking gap decision.
+  transform: Validate the required object and handle its fields according to the approved carrier and tracking gap
+    decision.
 - operation: confirmShipment
   partner_field: carrier.code
   direction: partner_to_erp
   business_central: null
-  transform: Validate UPS, FEDEX, USPS, DHL, or LTL; Shipping Agent Code is not exposed.
+  transform: Validate the contract enum; Shipping Agent Code is not exposed by the live API.
 - operation: confirmShipment
   partner_field: carrier.service
   direction: partner_to_erp
   business_central: null
-  transform: Validate optional nullable service name; Shipping Agent Service Code is not exposed.
+  transform: Validate the optional nullable string; Shipping Agent Service Code is not exposed by the live API.
 - operation: confirmShipment
   partner_field: packages
   direction: partner_to_erp
   business_central: null
-  transform: Validate a nonempty array; no per-package destination in the standard API.
+  transform: Validate at least one package and preserve package cardinality in any approved persistence design.
 - operation: confirmShipment
   partner_field: packages[].trackingNumber
   direction: partner_to_erp
   business_central: null
-  transform: Require one number per package, max 50 characters; do not flatten to a header tracking field.
+  transform: Validate one tracking number per package, maximum length 50; the API exposes no tracking field and
+    the underlying header field holds only one value.
 - operation: confirmShipment
   partner_field: packages[].weightLb
   direction: partner_to_erp
   business_central: null
-  transform: Validate a positive decimal when non-null; informational metadata, not an ERP write.
+  transform: Validate positive decimal pounds when supplied as a number; informational only, with no Business Central
+    write.
 - operation: confirmShipment
   partner_field: lines
   direction: partner_to_erp
   business_central: null
-  transform: Validate the nonempty array and resolve its entries against the order's Item lines before any write.
+  transform: Validate at least one shipment line and resolve the array against the order's nested item lines before
+    staging any quantity.
 - operation: confirmShipment
   partner_field: lines[].lineNumber
   direction: partner_to_erp
   business_central: salesOrderLines.sequence
-  transform: Read-only match within the order; use the matched line id for the conditional update.
+  transform: Match to a nested Item line under the specified order; use the line id for staging.
 - operation: confirmShipment
   partner_field: lines[].sku
   direction: partner_to_erp
   business_central: salesOrderLines.lineObjectNumber
-  transform: Validate against the matched line's item number; never update the SKU.
+  transform: Check against the SKU on the matched Item line; do not update the SKU.
 - operation: confirmShipment
   partner_field: lines[].quantityShipped
   direction: partner_to_erp
   business_central: salesOrderLines.shipQuantity
-  transform: Validate a positive decimal in the line unit against quantity - shippedQuantity; stage shipQuantity
-    and post through Microsoft.NAV.shipAndInvoice.
+  transform: Validate a positive decimal in the order line's unit of measure and compare to quantity - shippedQuantity;
+    stage with PATCH, then post via Microsoft.NAV.shipAndInvoice.
 - operation: confirmShipment
   partner_field: orderNumber
   direction: erp_to_partner
-  business_central: salesOrders.number
-  transform: Return the resolved order number; retain it across posting and replay.
+  business_central: salesShipments.orderNumber
+  transform: Return the source order number from the correlated posted shipment, unchanged.
 - operation: confirmShipment
   partner_field: shipmentNumber
   direction: erp_to_partner
   business_central: salesShipments.number
-  transform: After posting, read the posted shipment for the originating order by orderNumber, ordered by number
-    descending, under the posting lock; verify it belongs to this confirmation.
+  transform: After posting, query by orderNumber, sort number descending and take the newest shipment under the
+    per-order lock; verify it belongs to this posting.
 - operation: confirmShipment
   partner_field: fullyShipped
   direction: erp_to_partner
   business_central: salesOrderLines.shippedQuantity
-  transform: True when all Item lines have zero remaining quantity after the confirmed posting (quantity - shippedQuantity);
-    do not read the header flag.
+  transform: After posting, return true only when quantity - shippedQuantity is zero on every Item line.
 gaps:
-- description: The contract requires recording carrier, optional carrier service and one tracking number per package,
-    but API v2.0 exposes none of the corresponding fields on salesOrders or salesShipments. The underlying Sales
-    Header and Sales Shipment Header have only one header tracking field each, which cannot represent multiple packages.
+- description: The contract requires recording the carrier and one tracking number per package, but standard API
+    v2.0 exposes neither the carrier/service fields nor Package Tracking No. on salesOrders or salesShipments. The
+    underlying headers have only one Package Tracking No. field, so exposing it alone would not support multiple
+    packages.
   blocking: true
   options:
-  - 'Drop Business Central persistence for v1: accept and validate carrier, service and tracking data, document
-    the limitation in integration.yaml and README, and obtain Fabrikam''s acceptance of the contract deviation.'
-  - Have the Business Central team build an approved AL custom API that exposes carrier and service and stores separate
-    package tracking records linked to the posted shipment.
-  recommendation: Choose the custom API with one record per package and a durable link to the posted shipment; exposing
-    the single header tracking field alone does not satisfy the contract.
-  decision: null
+  - 'Drop Business Central persistence for v1: accept and validate the fields, document the limitation in integration.yaml
+    and the README, and obtain Fabrikam''s explicit agreement to any deviation from the recording requirement.'
+  - Have the Business Central team publish a custom AL API for carrier and service plus shipment-linked package
+    records, with one tracking number per package.
+  recommendation: Choose the custom AL API so the shipment record meets the contract without losing tracking numbers;
+    keep the partner card in Needs Engineer under escalation rule 1 until the engineer decides.
+  decision: 'Engineer accepted the recommendation: Choose the custom AL API so the shipment record meets the contract
+    without losing tracking numbers; keep the partner card in Needs Engineer under escalation rule 1 until the engineer
+    decides.'
   standards:
   - bc-api-playbook.md#known-api-gaps
+  - bc-api-playbook.md#ground-rules
   - partner-onboarding-runbook.md#escalation-rules
+  - partner-onboarding-runbook.md#board-statuses
 open_questions:
-- Which 5xx responses must be retained and replayed, and may a same-key retry proceed when reconciliation proves
-  the original attempt did not commit?
-- Across which orders and operations is an Idempotency-Key scoped, and is fabrikamShipmentId unique per order or
-  globally, with what response for conflicting payloads under a previously used shipment ID?
-- For shipment lines with an unknown lineNumber, a mismatched SKU or a duplicate lineNumber, can Fabrikam confirm
-  that each should reject the entire request with 422 and no writes?
-- Can Fabrikam confirm orderNumber ascending as the orderDate tie-breaker and live keyset pagination, where removals
-  are skipped and newly eligible rows before the cursor appear on a fresh poll?
+- What namespace should POST idempotency keys use across routes and orders, and which 5xx results should be replayed
+  versus allowing a retry after reconciliation establishes that no write committed?
+- Is fabrikamShipmentId unique per order or across all Fabrikam orders?
+- What validation outcome should the shipment API use for an unknown lineNumber, a mismatched SKU or a repeated
+  lineNumber within one request?
+- What stable tie-breaker should follow orderDate, and what pagination consistency does Fabrikam expect when orders
+  enter or leave the ready list between pages?
 review:
-  panel_verdict: APPROVED
-  rounds: 0
-  blocking_findings: 0
+  panel_verdict: REJECTED
+  rounds: 3
+  blocking_findings: 11
 standards:
 - bc-api-playbook.md#external-document-no
+- bc-api-playbook.md#ground-rules
 - bc-api-playbook.md#known-api-gaps
 - bc-api-playbook.md#ready-orders
 - bc-api-playbook.md#shipment-methods
 - bc-api-playbook.md#shipping-an-order
 - integration-standards.md#concurrency
+- integration-standards.md#configuration
 - integration-standards.md#error-contract
 - integration-standards.md#idempotency
+- integration-standards.md#logging
 - integration-standards.md#partner-data-with-no-business-central-field
 - integration-standards.md#project-layout
+- integration-standards.md#retries-and-backoff
+- partner-onboarding-runbook.md#board-statuses
 - partner-onboarding-runbook.md#escalation-rules
-- partner-onboarding-runbook.md#go-live-checklist
-- security-checklist.md#input-validation
 - security-checklist.md#partner-authentication
 - security-checklist.md#secrets
-- testing-standards.md#business-central-fake
 - testing-standards.md#ci-pipeline
 - testing-standards.md#required-tests
 generated_by: ERP Integrator (erp-integrator)

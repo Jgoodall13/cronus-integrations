@@ -1,177 +1,163 @@
-"""Fabrikam pull endpoint (integration-standards.md#project-layout)."""
+"""Fabrikam ready-order wire contract (integration-standards.md#naming)."""
 
 import asyncio
-import base64
-import binascii
-import hmac
 import json
 import re
-import secrets
 from datetime import date
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query, Request, Response
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, WithJsonSchema
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, WithJsonSchema, field_validator
 
 from app.bc_client import BusinessCentral, get_bc
-from app.erp.list_ready_orders import (
-    ORDER_NUMBER_PATTERN,
-    InvalidOrderData,
-    OrderPosition,
-    list_ready_orders,
-)
+from app.erp.list_ready_orders import ORDER_NUMBER_PATTERN, InvalidReadyOrder, ReadyPosition, list_ready_orders
 from app.errors import ProblemError
 
 router = APIRouter()
-_CURSOR_KEY = secrets.token_bytes(32)
-_CURSOR_CONTEXT = b"fabrikam/v1/list-ready-orders\x00"
-# Leave time for the template middleware and response serialization.
-_PULL_TIMEOUT_SECONDS = 9.5
 
-_ISO_COUNTRIES = frozenset("""
+# Officially assigned ISO 3166-1 alpha-2 codes (not reserved or user-assigned codes).
+_COUNTRIES = frozenset("""
 AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ
 CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR
 GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP
-KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS
-MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU
-RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ
-UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW
+KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ
+NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ
+TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW
 """.split())
 
-
-def _country(value: Any) -> str:
-    if not isinstance(value, str) or value not in _ISO_COUNTRIES:
-        raise ValueError("Expected an ISO 3166-1 alpha-2 code")
-    return value
-
-
-def _integer_query(value: Any) -> Any:
-    if isinstance(value, str) and not re.fullmatch(r"[0-9]+", value):
-        raise ValueError("Expected an integer")
-    return value
+# Unadorned dot-atom mailbox with DNS labels, not a display name or a URI.
+_ATOM = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_EMAIL = re.compile(rf"{_ATOM}(?:\.{_ATOM})*@{_LABEL}(?:\.{_LABEL})+")
 
 
-class ContractModel(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, strict=True)
+class WireModel(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, strict=True, hide_input_in_errors=True)
 
 
-class Customer(ContractModel):
-    number: str = Field(min_length=1)
+class Customer(WireModel):
+    number: str
     name: str
 
 
-class ShipTo(ContractModel):
+class Address(WireModel):
     name: str = Field(max_length=100)
     address_line_1: str = Field(alias="addressLine1", max_length=100)
     address_line_2: str | None = Field(default=None, alias="addressLine2", max_length=50)
     city: str = Field(max_length=30)
     state: str | None = Field(default=None, max_length=30)
     postal_code: str = Field(alias="postalCode", max_length=20)
-    country: Annotated[str, BeforeValidator(_country)] = Field(pattern=r"^[A-Z]{2}$")
+    country: str = Field(pattern=r"^[A-Z]{2}$")
+
+    @field_validator("country")
+    @classmethod
+    def assigned_country(cls, value: str) -> str:
+        if value not in _COUNTRIES:
+            raise ValueError("Unassigned country code")
+        return value
 
 
-class Contact(ContractModel):
+class Contact(WireModel):
     name: str | None = None
     phone: str | None = None
-    email: Annotated[str, WithJsonSchema({"type": "string", "format": "email"})] | None = None
+    email: str | None = Field(default=None, json_schema_extra={"format": "email"})
+
+    @field_validator("email")
+    @classmethod
+    def valid_email(cls, value: str | None) -> str | None:
+        if value is not None and (
+            len(value) > 254 or len(value.split("@", 1)[0]) > 64 or not _EMAIL.fullmatch(value)
+        ):
+            raise ValueError("Invalid email address")
+        return value
 
 
-class OrderLine(ContractModel):
+class OrderLine(WireModel):
     line_number: int = Field(alias="lineNumber")
-    sku: str = Field(min_length=1, max_length=20)
+    sku: str = Field(max_length=20)
     description: str | None = None
     quantity: Annotated[
         Decimal,
         Field(gt=0, allow_inf_nan=False),
         WithJsonSchema({"type": "number", "exclusiveMinimum": 0}, mode="serialization"),
     ]
-    unit_of_measure: str = Field(alias="unitOfMeasure", min_length=1, max_length=10)
+    unit_of_measure: str = Field(alias="unitOfMeasure", max_length=10)
 
 
-class Order(ContractModel):
+class Order(WireModel):
     order_number: str = Field(alias="orderNumber", pattern=ORDER_NUMBER_PATTERN)
     order_date: date = Field(alias="orderDate")
     requested_delivery_date: date | None = Field(default=None, alias="requestedDeliveryDate")
     service_level: Literal["STANDARD", "EXPEDITED", "OVERNIGHT"] = Field(alias="serviceLevel")
     allow_partial_shipment: bool = Field(alias="allowPartialShipment")
     customer: Customer
-    ship_to: ShipTo = Field(alias="shipTo")
+    ship_to: Address = Field(alias="shipTo")
     contact: Contact = Field(default_factory=Contact)
     lines: list[OrderLine] = Field(min_length=1)
 
 
-class OrderPage(ContractModel):
+class OrderPage(WireModel):
     orders: list[Order]
     next_cursor: str | None = Field(alias="nextCursor", max_length=512)
 
 
-def _cursor_mac(payload: bytes) -> bytes:
-    return hmac.digest(_CURSOR_KEY, _CURSOR_CONTEXT + payload, "sha256")
-
-
-def _base64url(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
-
-def _encode_cursor(position: OrderPosition) -> str:
-    order_date, number = position
-    payload = f"{order_date.isoformat()}:{number}".encode("ascii")
-    return _base64url(payload + _cursor_mac(payload))
-
-
-def _decode_cursor(token: str) -> OrderPosition:
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", token):
-        raise ProblemError(400)
-    try:
-        raw = base64.b64decode(token + "=" * (-len(token) % 4), altchars=b"-_", validate=True)
-    except binascii.Error:
-        raise ProblemError(400) from None
-    payload, signature = raw[:-32], raw[-32:]
-    if _base64url(raw) != token or not hmac.compare_digest(signature, _cursor_mac(payload)):
-        raise ProblemError(400)
-    # The authenticated payload was constructed from a validated order position.
-    day, number = payload.decode("ascii").split(":", 1)
-    return date.fromisoformat(day), number
-
-
-def _render_json(value: Any) -> str:
-    """Encode the validated page without turning Decimal into a string or float."""
+def _json(value: object) -> str:
+    """Serialize validated decimals as exact JSON numbers, not floats or strings."""
     if isinstance(value, Decimal):
         return str(value)
     if isinstance(value, date):
-        return json.dumps(value.isoformat())
+        value = value.isoformat()
     if isinstance(value, dict):
-        return "{" + ",".join(json.dumps(key) + ":" + _render_json(item) for key, item in value.items()) + "}"
+        return "{" + ",".join(f"{_json(key)}:{_json(item)}" for key, item in value.items()) + "}"
     if isinstance(value, list):
-        return "[" + ",".join(_render_json(item) for item in value) + "]"
-    return json.dumps(value, allow_nan=False, separators=(",", ":"))
+        return "[" + ",".join(map(_json, value)) + "]"
+    return json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
 
 
-@router.get("/orders", operation_id="listReadyOrders", response_model=OrderPage, tags=["orders"])
-async def get_ready_orders(
+class _OrderPageResponse(JSONResponse):
+    def render(self, content: object) -> bytes:
+        return _json(content).encode("utf-8")
+
+
+def _parse_limit(value: object) -> int:
+    # Query values arrive as strings; do not let coercion accept 1.0 or 1e1.
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
+        raise ValueError("Expected an integer limit")
+    digits = value.lstrip("0") or "0"
+    if len(digits) > 3:
+        raise ValueError("Limit is out of range")
+    return int(digits)
+
+
+@router.get("/orders", operation_id="listReadyOrders", response_model=OrderPage)
+async def list_ready_orders_route(
     request: Request,
-    status: Annotated[Literal["ready"], Query()],
     bc: Annotated[BusinessCentral, Depends(get_bc)],
-    limit: Annotated[int, Query(ge=1, le=100), BeforeValidator(_integer_query)] = 50,
+    status: Annotated[Literal["ready"], Query()],
+    limit: Annotated[int, BeforeValidator(_parse_limit), Query(ge=1, le=100)] = 50,
     cursor: Annotated[str | None, Query(max_length=512)] = None,
-) -> Response:
-    if any(len(request.query_params.getlist(key)) > 1 for key in ("status", "limit", "cursor")):
-        raise ProblemError(400)
-    after = _decode_cursor(cursor) if cursor is not None else None
+) -> JSONResponse:
+    """Authenticate in middleware and return only the validated partner shape."""
+    if any(len(request.query_params.getlist(name)) > 1 for name in ("status", "limit", "cursor")):
+        raise ProblemError(400, detail="Repeated ready-order query parameter.")
     try:
-        async with asyncio.timeout(_PULL_TIMEOUT_SECONDS):
-            orders, continuation = await list_ready_orders(bc, limit=limit, after=after)
-        page = OrderPage.model_validate({
-            "orders": orders,
-            "next_cursor": _encode_cursor(continuation) if continuation is not None else None,
-        })
+        after = ReadyPosition.decode(cursor) if cursor is not None else None
+    except ValueError:
+        raise ProblemError(400, detail="Invalid ready-order cursor.") from None
+
+    try:
+        # Bound the whole scan, not just individual client calls. Leave time to
+        # render the page and finish the template middleware's request handling.
+        async with asyncio.timeout(9.5):
+            orders, next_position = await list_ready_orders(bc, limit, after)
+        # Validate order numbers before encoding one into a cursor.
+        page = OrderPage(orders=orders, next_cursor=None)
+        if next_position is not None:
+            page.next_cursor = next_position.encode()
     except TimeoutError:
-        raise ProblemError(503) from None
-    except (InvalidOrderData, ValidationError):
-        raise ProblemError(502) from None
-    return Response(
-        content=_render_json(page.model_dump(by_alias=True, exclude_unset=True)),
-        media_type="application/json",
-        headers={"Cache-Control": "no-store"},
-    )
+        raise ProblemError(503, detail="Business Central is temporarily unavailable.") from None
+    except (InvalidReadyOrder, ValidationError):
+        raise ProblemError(502, detail="Business Central returned invalid ready-order data.") from None
+    return _OrderPageResponse(page.model_dump(by_alias=True, exclude_unset=True))
