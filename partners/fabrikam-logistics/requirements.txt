@@ -1,0 +1,11 @@
+# Pinned (integration-standards.md#dependencies). Python 3.13.
+fastapi==0.166.0
+starlette==1.10.0
+pydantic==2.14.4
+httpx==0.29.0
+uvicorn==0.56.0
+azure-identity==1.27.1
+azure-data-tables==12.7.0
+# test
+pytest==9.2.0
+pytest-cov==7.1.0
