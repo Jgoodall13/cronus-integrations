@@ -1,10 +1,10 @@
 # Fabrikam Logistics adapter
 
-CRONUS USA's integration for Fabrikam Logistics (3PL): The integration must let Fabrikam Logistics pull released sales orders, acknowledge them with its own order ID, and confirm shipments.
+CRONUS USA's integration for Fabrikam Logistics (3PL): The integration must let Fabrikam pull released sales orders, acknowledge them with its own order ID, and confirm shipments.
 
 Built by the ERP Integrator on the CRONUS adapter template, from `Fabrikam Connect - Client Order API` v1.4.0
-(`contract/fabrikam-logistics.openapi.yaml`). The review panel's verdict: **APPROVED** after 0
-round(s), 0 blocking finding(s) raised and addressed in review. Mappings, gaps and decisions are in
+(`contract/fabrikam-logistics.openapi.yaml`). The review panel's verdict: **REJECTED** after 3
+round(s), 11 blocking finding(s) raised and addressed in review. Mappings, gaps and decisions are in
 [`integration.yaml`](integration.yaml).
 
 ## Endpoints
@@ -14,9 +14,9 @@ needs `Idempotency-Key`.
 
 | Endpoint | Operation | Purpose |
 |---|---|---|
-| `GET /fabrikam/v1/orders` | `listReadyOrders` | Let Fabrikam pull orders that are released for shipping and not yet acknowledged. |
-| `POST /fabrikam/v1/orders/{orderNumber}/acknowledgement` | `acknowledgeOrder` | Let Fabrikam record its WMS order ID against an accepted order so the order stops appearing in the ready list. |
-| `POST /fabrikam/v1/orders/{orderNumber}/shipments` | `confirmShipment` | Let Fabrikam report what shipped, with quantities per order line, the carrier, and one tracking number per package. |
+| `GET /fabrikam/v1/orders` | `listReadyOrders` | List orders ready for Fabrikam to fulfil. |
+| `POST /fabrikam/v1/orders/{orderNumber}/acknowledgement` | `acknowledgeOrder` | Record Fabrikam's order ID against the client's order after the WMS accepts it. |
+| `POST /fabrikam/v1/orders/{orderNumber}/shipments` | `confirmShipment` | Confirm that some or all of an order has shipped from Fabrikam's warehouse. |
 
 Errors are RFC 9457 problem details (`application/problem+json`).
 
@@ -52,11 +52,11 @@ Fabrikam Logistics runs these against the test endpoint, with separately issued 
 
 ## Known limitations and decisions
 
-- The contract requires recording carrier, optional carrier service and one tracking number per package, but API v2.0 exposes none of the corresponding fields on salesOrders or salesShipments. The underlying Sales Header and Sales Shipment Header have only one header tracking field each, which cannot represent multiple packages. **Not yet decided.** Recommendation: Choose the custom API with one record per package and a durable link to the posted shipment; exposing the single header tracking field alone does not satisfy the contract.
+- Fabrikam requires carrier information and one tracking number per package to be recorded against each shipment. API v2.0 exposes neither Shipping Agent Code, Shipping Agent Service Code nor Package Tracking No. from Sales Header (36) or Sales Shipment Header (110), and the table's single tracking field cannot represent a package array. **Decision:** For v1, take option 1: accept and validate carrier, service and tracking numbers, don't persist them in Business Central, and document the limitation in integration.yaml and the README. The Business Central team builds the custom API for v2.
 
 ## Open questions
 
-- Which 5xx responses must be retained and replayed, and may a same-key retry proceed when reconciliation proves the original attempt did not commit?
-- Across which orders and operations is an Idempotency-Key scoped, and is fabrikamShipmentId unique per order or globally, with what response for conflicting payloads under a previously used shipment ID?
-- For shipment lines with an unknown lineNumber, a mismatched SKU or a duplicate lineNumber, can Fabrikam confirm that each should reject the entire request with 422 and no writes?
-- Can Fabrikam confirm orderNumber ascending as the orderDate tie-breaker and live keyset pagination, where removals are skipped and newly eligible rows before the cursor appear on a fresh poll?
+- Which error responses must be retained for exact replay, and may a retryable 5xx be reprocessed once reconciliation proves there was no side effect?
+- Is an Idempotency-Key scoped across both POST operations and all orders, and what response should a reuse on a different operation or order with the same body receive?
+- Which outcomes should apply to unknown line numbers, SKU mismatches and duplicate line numbers, and should duplicate quantities ever be summed (Needs Engineer under escalation rule 2 because this affects inventory)?
+- May the ready list use orderNumber as the orderDate tie-breaker and continue from that position in the live ready set when acknowledgements or new releases change it between pages?
