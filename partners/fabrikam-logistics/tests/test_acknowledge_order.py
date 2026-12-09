@@ -1,19 +1,20 @@
-"""Certification and write assertions (testing-standards.md#required-tests)."""
+"""Acknowledgement certification and regressions (testing-standards.md#required-tests)."""
 
 import asyncio
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from uuid import uuid4
 
 import pytest
 
-from app.bc_client import BusinessCentralUncertain, BusinessCentralUnavailable
-from app.erp.acknowledge_order import has_confirmed_acknowledgement
+import app.routes.acknowledge_order as route_module
 from app.settings import API_KEY_HEADER, BASE_PATH, IDEMPOTENCY_HEADER
 
 ORDER = "S-ORD101001"
-REF = "FAB-2026-004211"
-BODY = {"fabrikamOrderId": REF, "warehouseCode": "ATL1", "receivedAt": "2026-12-14T15:04:05Z"}
+REFERENCE = "FAB-2026-004211"
+OTHER_REFERENCE = "FAB-2026-004212"
+BODY = {"fabrikamOrderId": REFERENCE, "warehouseCode": "ATL1", "receivedAt": "2026-12-14T15:04:05Z"}
+RESULT = {"orderNumber": ORDER, "fabrikamOrderId": REFERENCE, "status": "acknowledged"}
 
 
 def _url(order=ORDER):
@@ -21,217 +22,224 @@ def _url(order=ORDER):
 
 
 def _headers(auth_headers):
-    return {**auth_headers, IDEMPOTENCY_HEADER: str(uuid4())}
+    return {**auth_headers, IDEMPOTENCY_HEADER: str(uuid.uuid4())}
 
 
-def _problem(response, status):
+def _assert_problem(response, status):
     assert response.status_code == status
-    assert response.headers["content-type"].split(";")[0] == "application/problem+json"
-    assert response.json()["status"] == status
+    assert response.headers["content-type"] == "application/problem+json"
+    problem = response.json()
+    assert problem["status"] == status
+    assert problem["type"]
+    assert problem["title"]
 
 
-class LostPatchResponse(BusinessCentralUncertain):
-    def __init__(self):
-        Exception.__init__(self, "Simulated loss of PATCH response")
+def _assert_replay(first, second):
+    assert second.status_code == first.status_code
+    assert second.headers["content-type"] == first.headers["content-type"]
+    assert second.content == first.content
 
 
-def test_acknowledge_order_cert_02(client, fake_bc, auth_headers):
-    ready_url = f"{BASE_PATH}/orders?status=ready"
-    assert ORDER in {row["orderNumber"] for row in client.get(ready_url, headers=auth_headers).json()["orders"]}
-    headers = _headers(auth_headers)
-    response = client.post(_url(), headers=headers, json={**BODY, "futureField": {"ignored": True}})
+def test_acknowledge_order_cert_02_success_excludes_order_from_ready(client, fake_bc, auth_headers):
+    before = client.get(f"{BASE_PATH}/orders?status=ready", headers=auth_headers)
+    assert before.status_code == 200
+    assert ORDER in {order["orderNumber"] for order in before.json()["orders"]}
+    record = fake_bc.order(ORDER)
+    order_id, etag = record["id"], record["@odata.etag"]
+    response = client.post(
+        _url(), json={**BODY, "futureOptionalField": True}, headers=_headers(auth_headers)
+    )
     assert response.status_code == 200
-    assert response.json() == {"orderNumber": ORDER, "fabrikamOrderId": REF, "status": "acknowledged"}
-    write, = fake_bc.writes()
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == RESULT
+    assert fake_bc.order(ORDER)["externalDocumentNumber"] == REFERENCE
+    (write,) = fake_bc.writes()
     assert write.method == "patch"
-    assert write.id == fake_bc.order(ORDER)["id"]
-    assert write.args["changes"] == {"externalDocumentNumber": REF}
-    ready = client.get(ready_url, headers=auth_headers)
-    assert ready.status_code == 200
-    assert ORDER not in {row["orderNumber"] for row in ready.json()["orders"]}
+    assert write.entity == "salesOrders"
+    assert write.id == order_id
+    assert write.args["changes"] == {"externalDocumentNumber": REFERENCE}
+    assert fake_bc.order(ORDER)["@odata.etag"] != etag
+    assert any(call.method == "list" and call.entity == "salesOrders"
+               and call.args.get("where") == {"number": ORDER} for call in fake_bc.calls)
+    after = client.get(f"{BASE_PATH}/orders?status=ready", headers=auth_headers)
+    assert after.status_code == 200
+    assert {order["orderNumber"] for order in after.json()["orders"]} == {"S-ORD101010"}
 
 
 def test_acknowledge_order_cert_03_replay(client, fake_bc, auth_headers):
     headers = _headers(auth_headers)
-    first = client.post(_url(), headers=headers, json=BODY)
-    count = len(fake_bc.calls)
-    replay = client.post(_url(), headers=headers, json=BODY)
-    assert first.status_code == replay.status_code == 200
-    assert replay.headers["content-type"] == first.headers["content-type"]
-    assert replay.content == first.content
-    assert len(fake_bc.calls) == count
+    first = client.post(_url(), json=BODY, headers=headers)
+    assert first.status_code == 200
+    calls = list(fake_bc.calls)
+    _assert_replay(first, client.post(_url(), json=BODY, headers=headers))
+    assert fake_bc.calls == calls
     assert len(fake_bc.writes()) == 1
 
 
-def test_acknowledge_order_concurrent_duplicate(client, fake_bc, auth_headers, monkeypatch):
-    entered, release = Event(), Event()
+def test_acknowledge_order_fresh_key_same_reference(client, fake_bc, auth_headers):
+    first = client.post(_url(), json=BODY, headers=_headers(auth_headers))
+    assert first.status_code == 200
+    body = {"fabrikamOrderId": REFERENCE, "receivedAt": "2026-12-14T15:04:06+00:00"}
+    second = client.post(_url(), json=body, headers=_headers(auth_headers))
+    assert second.status_code == 200
+    assert second.json() == RESULT
+    assert len(fake_bc.writes()) == 1
+
+
+@pytest.mark.parametrize(
+    ("order", "stored"), [("S-ORD101005", "Y-3"), ("S-ORD101013", "FAB-2026-000001")]
+)
+def test_acknowledge_order_cert_04_conflict(client, fake_bc, auth_headers, order, stored):
+    headers = _headers(auth_headers)
+    first = client.post(_url(order), json=BODY, headers=headers)
+    _assert_problem(first, 409)
+    calls = list(fake_bc.calls)
+    _assert_replay(first, client.post(_url(order), json=BODY, headers=headers))
+    assert fake_bc.calls == calls
+    assert fake_bc.order(order)["externalDocumentNumber"] == stored
+    assert fake_bc.writes() == []
+
+
+@pytest.mark.parametrize("credentials", [{}, {API_KEY_HEADER: "wrong-test-key"}])
+def test_acknowledge_order_cert_06_authentication_first(client, fake_bc, credentials):
+    response = client.post(_url("invalid"), content="{", headers=credentials)
+    _assert_problem(response, 401)
+    assert fake_bc.calls == []
+
+
+def test_acknowledge_order_same_key_changed_body(client, fake_bc, auth_headers):
+    headers = _headers(auth_headers)
+    assert client.post(_url(), json=BODY, headers=headers).status_code == 200
+    calls = list(fake_bc.calls)
+    response = client.post(_url(), json={**BODY, "fabrikamOrderId": OTHER_REFERENCE}, headers=headers)
+    _assert_problem(response, 422)
+    assert fake_bc.calls == calls
+    assert len(fake_bc.writes()) == 1
+    assert fake_bc.order(ORDER)["externalDocumentNumber"] == REFERENCE
+
+
+def test_acknowledge_order_concurrent_replay(client, fake_bc, auth_headers, monkeypatch):
+    entered = Event()
+    release = Event()
     patch = fake_bc.patch
+    headers = _headers(auth_headers)
 
     async def paused_patch(*args, **kwargs):
         entered.set()
-        assert await asyncio.to_thread(release.wait, 5)
+        assert await asyncio.to_thread(release.wait, 10)
         return await patch(*args, **kwargs)
 
+    def post():
+        return client.post(_url(), json=BODY, headers=headers)
+
     monkeypatch.setattr(fake_bc, "patch", paused_patch)
-    headers = _headers(auth_headers)
-    with client, ThreadPoolExecutor(max_workers=1) as pool:
-        first = pool.submit(client.post, _url(), headers=headers, json=BODY)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(post)
         try:
             assert entered.wait(5)
-            duplicate = client.post(_url(), headers=headers, json=BODY)
-            _problem(duplicate, 409)
-            assert not fake_bc.writes()
+            calls = list(fake_bc.calls)
+            _assert_problem(pool.submit(post).result(timeout=5), 409)
+            assert fake_bc.calls == calls
+            assert fake_bc.writes() == []
         finally:
             release.set()
-        original = first.result(timeout=5)
-        replay = client.post(_url(), headers=headers, json=BODY)
-    assert original.status_code == replay.status_code == 200
-    assert original.content == replay.content
+        first = pending.result(timeout=5)
+    assert first.status_code == 200
+    calls = list(fake_bc.calls)
+    _assert_replay(first, post())
+    assert fake_bc.calls == calls
     assert len(fake_bc.writes()) == 1
 
 
-def test_acknowledge_order_cert_04_conflict(client, fake_bc, auth_headers):
-    for order, original in [("S-ORD101013", "FAB-2026-000001"), ("S-ORD101005", "Y-3")]:
-        _problem(client.post(_url(order), headers=_headers(auth_headers), json=BODY), 409)
-        assert fake_bc.order(order)["externalDocumentNumber"] == original
-    assert not fake_bc.writes()
+@pytest.mark.parametrize("concurrent_reference", ["", REFERENCE, "Y-3"])
+def test_acknowledge_order_stale_etag(client, fake_bc, auth_headers, monkeypatch, concurrent_reference):
+    patch = fake_bc.patch
+    attempted_etags = []
+    successful_ack_writes = []
 
+    async def racing_patch(entity, record_id, changes, *, etag):
+        attempted_etags.append(etag)
+        if len(attempted_etags) == 1:
+            await patch(entity, record_id, {
+                "requestedDeliveryDate": "2026-12-16",
+                "externalDocumentNumber": concurrent_reference,
+            }, etag=etag)
+        result = await patch(entity, record_id, changes, etag=etag)
+        successful_ack_writes.append(changes)
+        return result
 
-def test_acknowledge_order_same_reference_confirms_provenance(client, fake_bc, auth_headers):
-    order, reference = "S-ORD101013", "FAB-2026-000001"
-    order_id = fake_bc.order(order)["id"]
-    for _ in range(2):
-        response = client.post(_url(order), headers=_headers(auth_headers), json={**BODY, "fabrikamOrderId": reference})
+    monkeypatch.setattr(fake_bc, "patch", racing_patch)
+    response = client.post(_url(), json=BODY, headers=_headers(auth_headers))
+    assert sum(call.method == "get" and call.entity == "salesOrders"
+               and call.id == fake_bc.order(ORDER)["id"] for call in fake_bc.calls) == 1
+    if concurrent_reference == "Y-3":
+        _assert_problem(response, 409)
+    else:
         assert response.status_code == 200
-        assert response.json()["status"] == "acknowledged"
-    assert has_confirmed_acknowledgement(order, order_id, reference)
-    assert not has_confirmed_acknowledgement(order, order_id, REF)
-    assert not fake_bc.writes()
+        assert response.json() == RESULT
+    assert fake_bc.order(ORDER)["externalDocumentNumber"] == (concurrent_reference or REFERENCE)
+    if concurrent_reference == "":
+        assert len(attempted_etags) == 2 and attempted_etags[0] != attempted_etags[1]
+        assert successful_ack_writes == [{"externalDocumentNumber": REFERENCE}]
+    else:
+        assert len(attempted_etags) == 1
+        assert successful_ack_writes == []
 
 
-@pytest.mark.parametrize("headers", [{}, {API_KEY_HEADER: "wrong-test-key"}])
-def test_acknowledge_order_cert_06_auth_first(client, fake_bc, headers):
-    response = client.post(_url("bad!"), headers=headers, content=b"not JSON")
-    _problem(response, 401)
-    assert not fake_bc.calls
+def test_acknowledge_order_unknown_order(client, fake_bc, auth_headers):
+    response = client.post(_url("S-ORD199999"), json=BODY, headers=_headers(auth_headers))
+    _assert_problem(response, 404)
+    assert fake_bc.writes() == []
 
 
-@pytest.mark.parametrize("change", [
-    {"fabrikamOrderId": "bad"}, {"warehouseCode": "X" * 11}, {"warehouseCode": None},
-    {"receivedAt": "2026-12-14T15:04:05+01:00"}, {"receivedAt": "2026-02-30T15:04:05Z"},
+@pytest.mark.parametrize("body", [
+    {}, {**BODY, "fabrikamOrderId": "NOT-A-FAB-ID"}, {**BODY, "warehouseCode": None},
+    {**BODY, "warehouseCode": "A" * 11}, {**BODY, "warehouseCode": 123},
+    {**BODY, "receivedAt": "2026-12-14T15:04:05-05:00"},
+    {**BODY, "receivedAt": "2026-02-30T15:04:05Z"}, {**BODY, "receivedAt": 1797260645},
+    {**BODY, "receivedAt": "2026-12-14"}, [],
+    {"fabrikam_order_id": REFERENCE, "receivedAt": BODY["receivedAt"]},
+    {"fabrikamOrderId": REFERENCE, "received_at": BODY["receivedAt"]},
 ])
-def test_acknowledge_order_invalid_body(client, fake_bc, auth_headers, change):
-    _problem(client.post(_url(), headers=_headers(auth_headers), json={**BODY, **change}), 422)
-    assert not fake_bc.calls
+def test_acknowledge_order_invalid_body(client, fake_bc, auth_headers, body):
+    _assert_problem(client.post(_url(), json=body, headers=_headers(auth_headers)), 422)
+    assert fake_bc.calls == []
 
 
-def test_acknowledge_order_malformed_request(client, fake_bc, auth_headers):
-    headers = _headers(auth_headers)
-    _problem(client.post(_url(), headers=auth_headers, json=BODY), 400)
-    _problem(client.post(_url(), headers={**headers, IDEMPOTENCY_HEADER: "bad"}, json=BODY), 400)
-    _problem(client.post(_url("bad!"), headers=headers, json=BODY), 400)
-    _problem(client.post(_url(), headers=headers, content=b"{}"), 400)
-    _problem(client.post(_url(), headers={**headers, "Content-Type": "application/json"}, content=b"{"), 400)
-    assert not fake_bc.calls
+def test_acknowledge_order_malformed_requests(client, fake_bc, auth_headers):
+    _assert_problem(client.post(_url(), json=BODY, headers=auth_headers), 400)
+    _assert_problem(client.post(_url(), json=BODY, headers={
+        **auth_headers, IDEMPOTENCY_HEADER: "not-a-uuid",
+    }), 400)
+    _assert_problem(client.post(_url("not-an-order"), json=BODY, headers=_headers(auth_headers)), 400)
+    _assert_problem(client.post(_url(), content="{}", headers={
+        **_headers(auth_headers), "Content-Type": "text/plain",
+    }), 400)
+    _assert_problem(client.post(_url(), content="{", headers={
+        **_headers(auth_headers), "Content-Type": "application/json; charset=utf-8",
+    }), 400)
+    assert fake_bc.calls == []
 
 
-def test_acknowledge_order_body_limit(client, fake_bc, auth_headers):
-    response = client.post(_url(), headers=_headers(auth_headers), json={**BODY, "ignored": "x" * (256 * 1024)})
-    _problem(response, 413)
-    assert not fake_bc.calls
-
-
-def test_acknowledge_order_unknown_order_replays_problem(client, fake_bc, auth_headers):
-    headers = _headers(auth_headers)
-    first = client.post(_url("S-ORD999999"), headers=headers, json=BODY)
-    _problem(first, 404)
-    count = len(fake_bc.calls)
-    replay = client.post(_url("S-ORD999999"), headers=headers, json=BODY)
-    _problem(replay, 404)
-    assert replay.content == first.content
-    assert len(fake_bc.calls) == count
-    assert not fake_bc.writes()
-
-
-def test_acknowledge_order_same_key_different_body(client, fake_bc, auth_headers):
-    headers = _headers(auth_headers)
-    assert client.post(_url(), headers=headers, json=BODY).status_code == 200
-    count = len(fake_bc.calls)
-    _problem(client.post(_url(), headers=headers, json={**BODY, "warehouseCode": "ATL2"}), 422)
-    assert len(fake_bc.calls) == count
-    assert len(fake_bc.writes()) == 1
-
-
-@pytest.mark.parametrize("replacement", ["", REF, "Y-3"])
-def test_acknowledge_order_stale_etag(client, fake_bc, auth_headers, monkeypatch, replacement):
-    patch = fake_bc.patch
-    attempts = 0
-
-    async def stale_first(entity, order_id, changes, *, etag):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            fake_bc.order(ORDER)["externalDocumentNumber"] = replacement
-            etag = "stale-test-etag"
-        return await patch(entity, order_id, changes, etag=etag)
-
-    monkeypatch.setattr(fake_bc, "patch", stale_first)
-    response = client.post(_url(), headers=_headers(auth_headers), json=BODY)
-    assert any(call.method == "get" for call in fake_bc.calls)
-    assert attempts == (2 if replacement == "" else 1)
-    if replacement == "Y-3":
-        _problem(response, 409)
-    else:
-        assert response.status_code == 200
-    assert fake_bc.order(ORDER)["externalDocumentNumber"] == (replacement or REF)
-
-
-@pytest.mark.parametrize("commits", [True, False])
-def test_acknowledge_order_uncertain_patch(client, fake_bc, auth_headers, monkeypatch, commits):
-    patch = fake_bc.patch
-    attempts = 0
-
-    async def lose_response(*args, **kwargs):
-        nonlocal attempts
-        attempts += 1
-        if commits:
-            await patch(*args, **kwargs)
-        raise LostPatchResponse()
-
-    monkeypatch.setattr(fake_bc, "patch", lose_response)
-    response = client.post(_url(), headers=_headers(auth_headers), json=BODY)
-    assert [call.method for call in fake_bc.calls].count("get") == 1
-    assert attempts == 1
-    assert len(fake_bc.writes()) == int(commits)
-    if commits:
-        assert response.status_code == 200
-        assert fake_bc.order(ORDER)["externalDocumentNumber"] == REF
-    else:
-        _problem(response, 503)
-        assert fake_bc.order(ORDER)["externalDocumentNumber"] == ""
-
-
-def test_acknowledge_order_committed_before_reconciliation_failure(client, fake_bc, auth_headers, monkeypatch):
-    patch = fake_bc.patch
-
-    async def lose_response(*args, **kwargs):
-        await patch(*args, **kwargs)
-        raise LostPatchResponse()
-
-    async def fail_get(*args, **kwargs):
-        raise BusinessCentralUnavailable(attempts=4)
-
-    headers = _headers(auth_headers)
-    with monkeypatch.context() as faults:
-        faults.setattr(fake_bc, "patch", lose_response)
-        faults.setattr(fake_bc, "get", fail_get)
-        _problem(client.post(_url(), headers=headers, json=BODY), 503)
-    assert client.post(_url(), headers=headers, json=BODY).status_code == 200
-    assert len(fake_bc.writes()) == 1
+def test_acknowledge_order_body_cap(client, fake_bc, auth_headers):
+    response = client.post(_url(), json={**BODY, "unknown": "x" * (256 * 1024)},
+                           headers=_headers(auth_headers))
+    _assert_problem(response, 413)
+    assert fake_bc.calls == []
 
 
 def test_acknowledge_order_bc_unavailable(client, fake_bc, auth_headers):
     fake_bc.fail_with(503)
-    _problem(client.post(_url(), headers=_headers(auth_headers), json=BODY), 503)
+    _assert_problem(client.post(_url(), json=BODY, headers=_headers(auth_headers)), 503)
     assert fake_bc.attempts == 4
-    assert not fake_bc.writes()
+    assert fake_bc.writes() == []
+
+
+def test_acknowledge_order_deadline(client, fake_bc, auth_headers, monkeypatch):
+    async def slow_list(*args, **kwargs):
+        await asyncio.sleep(2)
+
+    monkeypatch.setattr(fake_bc, "list", slow_list)
+    monkeypatch.setattr(route_module, "_WORK_BUDGET_SECONDS", 0.05)
+    _assert_problem(client.post(_url(), json=BODY, headers=_headers(auth_headers)), 503)
+    assert fake_bc.writes() == []

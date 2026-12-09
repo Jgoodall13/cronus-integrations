@@ -1,26 +1,27 @@
-"""Stage, post and reconcile one shipment (bc-api-playbook.md#shipping-an-order)."""
+"""Stage and verify shipment posting (bc-api-playbook.md#shipping-an-order)."""
 
-import asyncio
 import re
-from dataclasses import dataclass, field, replace
+from collections.abc import Awaitable
+from dataclasses import dataclass, field
 from decimal import Decimal
+from math import isfinite
 
 from app.bc_client import (
     BusinessCentral,
+    BusinessCentralError,
     BusinessCentralNotFound,
     BusinessCentralPreconditionFailed,
     BusinessCentralUncertain,
 )
 from app.errors import ProblemError
-from app.locks import order_lock
 
 _ZERO = Decimal(0)
-_ACK_REFERENCE = re.compile(r"FAB-[0-9]{4}-[0-9]{6}")
+_ACK = re.compile(r"FAB-[0-9]{4}-[0-9]{6}")
 
 
 @dataclass(frozen=True)
-class RequestedLine:
-    sequence: int
+class ShipmentLine:
+    line_number: int
     sku: str
     quantity: Decimal
 
@@ -33,197 +34,244 @@ class ShipmentResult:
 
 
 @dataclass(frozen=True)
-class LineState:
+class ItemBalance:
     sequence: int
-    kind: str
     sku: str
+    uom: str
     ordered: Decimal
     shipped: Decimal
 
-    @property
-    def remaining(self) -> Decimal:
-        return self.ordered - self.shipped
-
-
-@dataclass(frozen=True)
-class Posting:
-    order_id: str
-    baseline: dict[str, LineState]
-    intended: dict[str, Decimal]
-    prior_number: str | None
-
 
 @dataclass
-class Confirmation:
-    order_number: str
-    fingerprint: str
-    posting: Posting | None = None
-    action_returned: bool = False
+class ShipmentAttempt:
+    shipment_id: str
+    order_id: str
+    baseline: dict[str, ItemBalance]
+    targets: dict[str, Decimal]
+    previous_document: str | None
+    write_outcome_unknown: bool = False
+    posting_confirmed: bool = False
     result: ShipmentResult | None = None
 
+    def expected_shipped(self, line_id: str) -> Decimal:
+        return self.baseline[line_id].shipped + self.targets[line_id]
+
 
 @dataclass
-class ShipmentState:
-    """Single-replica bookkeeping, scoped to the running app."""
+class ShipmentAttempts:
+    """Process-local recovery state, accessed under the template's order lock."""
 
-    by_id: dict[str, Confirmation] = field(default_factory=dict)
-    blocked_orders: set[str] = field(default_factory=set)
+    by_order: dict[str, ShipmentAttempt] = field(default_factory=dict)
+    orders_by_id: dict[str, str] = field(default_factory=dict)
+
+    def remove(self, order_number: str, shipment_id: str) -> None:
+        del self.by_order[order_number]
+        del self.orders_by_id[shipment_id]
+
+    def release_completed(self, order_number: str, shipment_id: str) -> None:
+        attempt = self.by_order.get(order_number)
+        if attempt and attempt.shipment_id == shipment_id and attempt.result is not None:
+            self.remove(order_number, shipment_id)
 
 
-def _decimal(value: object) -> Decimal:
-    return Decimal(str(value))
+async def _find_order(bc: BusinessCentral, order_number: str) -> dict | None:
+    rows = await bc.list("salesOrders", where={"number": order_number}, top=1)
+    return rows[0] if rows else None
 
 
-def _snapshot(rows: list[dict]) -> dict[str, LineState]:
+async def _lines(bc: BusinessCentral, order_id: str) -> dict[str, dict]:
+    rows = await bc.list("salesOrderLines", parent=("salesOrders", order_id))
+    return {row["id"]: row for row in rows}
+
+
+def _balances(rows: dict[str, dict]) -> dict[str, ItemBalance]:
     return {
-        row["id"]: LineState(
-            row["sequence"], row["lineType"], row.get("lineObjectNumber", ""),
-            _decimal(row.get("quantity") or 0), _decimal(row.get("shippedQuantity") or 0),
+        line_id: ItemBalance(
+            line["sequence"], line["lineObjectNumber"], line["unitOfMeasureCode"],
+            Decimal(str(line["quantity"])), Decimal(str(line["shippedQuantity"])),
         )
-        for row in rows
+        for line_id, line in rows.items() if line["lineType"] == "Item"
     }
 
 
-def _plan(baseline: dict[str, LineState], requested: list[RequestedLine], partial: bool) -> dict[str, Decimal]:
-    items = {line.sequence: (key, line) for key, line in baseline.items() if line.kind == "Item"}
-    intended = dict.fromkeys(baseline, _ZERO)
-    seen = set()
-    for entry in requested:
-        match = items.get(entry.sequence)
-        if match is None or match[1].sku != entry.sku or entry.sequence in seen:
-            raise ProblemError(422, "Each shipment line must identify a distinct order Item line with its exact SKU.")
-        seen.add(entry.sequence)
-        intended[match[0]] = entry.quantity
-    for key, line in items.values():
-        amount = intended[key]
-        if amount > line.remaining:
-            raise ProblemError(409, "A shipment quantity exceeds the remaining order quantity.")
-        if not partial and amount != line.remaining:
-            raise ProblemError(409, "This order must ship all remaining Item quantities together.")
-    return intended
+def _check_order(order: dict) -> None:
+    """Recognize Fabrikam's reference, not arbitrary customer references."""
+    if not _ACK.fullmatch(order.get("externalDocumentNumber") or ""):
+        raise ProblemError(409, detail="The order has not been acknowledged by Fabrikam.")
+    if order["status"] != "Open":
+        raise ProblemError(409, detail="The order is not released for shipment.")
 
 
-def _json_quantity(value: Decimal) -> int | float:
-    # The shared client's JSON transport takes numbers, not Decimal instances.
-    encoded = int(value) if value == value.to_integral_value() else float(value)
-    if _decimal(encoded) != value:
-        raise ProblemError(422, "A shipment quantity cannot be sent without losing precision.")
-    return encoded
+def _targets(order: dict, rows: dict[str, dict], balances: dict[str, ItemBalance],
+             requested: list[ShipmentLine]) -> dict[str, Decimal]:
+    targets = dict.fromkeys(rows, _ZERO)
+    by_sequence = {line.sequence: (key, line) for key, line in balances.items()}
+    seen: set[int] = set()
+    for request_line in requested:
+        match = by_sequence.get(request_line.line_number)
+        if not match or match[1].sku != request_line.sku or request_line.line_number in seen:
+            raise ProblemError(422, detail="Each shipment line must identify a distinct Item line by number and SKU.")
+        seen.add(request_line.line_number)
+        targets[match[0]] = request_line.quantity
+    remaining = {key: line.ordered - line.shipped for key, line in balances.items()}
+    if any(targets[key] > balance for key, balance in remaining.items()):
+        raise ProblemError(409, detail="A shipment quantity exceeds the outstanding order quantity.")
+    if not order["partialShipping"] and any(targets[key] != balance for key, balance in remaining.items()):
+        raise ProblemError(409, detail="This order does not allow partial shipments.")
+    return targets
 
 
-async def _latest_shipment(bc: BusinessCentral, number: str) -> str | None:
-    rows = await bc.list("salesShipments", where={"orderNumber": number}, orderby="number desc", top=1)
+def _json_number(quantity: Decimal) -> int | float:
+    # The template PATCH accepts JSON primitives; never stage a rounded quantity.
+    if quantity == quantity.to_integral_value():
+        return int(quantity)
+    number = float(quantity)
+    if not isfinite(number) or Decimal(str(number)) != quantity:
+        raise ProblemError(422, detail="A shipment quantity cannot be represented exactly for posting.")
+    return number
+
+
+async def _latest_document(bc: BusinessCentral, order_number: str) -> str | None:
+    rows = await bc.list("salesShipments", where={"orderNumber": order_number}, orderby="number desc", top=1)
     return rows[0]["number"] if rows else None
 
 
-def _unresolved() -> ProblemError:
-    return ProblemError(503, "Shipment processing is unresolved. Retry the original confirmation.")
+def _staged(row: dict) -> Decimal:
+    return Decimal(str(row.get("shipQuantity", 0) or 0))
 
 
-async def _stage(
-    bc: BusinessCentral, state: ShipmentState, number: str, requested: list[RequestedLine],
-) -> Posting:
-    """Re-read the entire fulfillment plan on 412 (integration-standards.md#concurrency)."""
-    for retry in (False, True):
-        orders = await bc.list("salesOrders", where={"number": number}, top=1)
-        if not orders:
-            raise ProblemError(404, "Order not found.")
-        order = orders[0]
-        if not _ACK_REFERENCE.fullmatch(order.get("externalDocumentNumber") or ""):
-            raise ProblemError(409, "Fabrikam has not acknowledged this order.")
-        parent = ("salesOrders", order["id"])
-        rows = await bc.list("salesOrderLines", parent=parent)
-        baseline = _snapshot(rows)
-        intended = _plan(baseline, requested, order["partialShipping"])
-        encoded = {key: _json_quantity(value) for key, value in intended.items()}
-        prior = await _latest_shipment(bc, number)
-        try:
-            for row in rows:
-                key = row["id"]
-                if intended[key] or _decimal(row.get("shipQuantity") or 0):
-                    await bc.patch("salesOrderLines", key, {"shipQuantity": encoded[key]},
-                                   etag=row["@odata.etag"], parent=parent)
-        except BusinessCentralPreconditionFailed:
-            if retry:
-                raise ProblemError(409, "Order lines changed while staging the shipment.") from None
-            continue
-        except (BusinessCentralUncertain, TimeoutError):
-            state.blocked_orders.add(number)
-            raise _unresolved() from None
-        except asyncio.CancelledError:
-            state.blocked_orders.add(number)
-            raise
-
-        staged = await bc.list("salesOrderLines", parent=parent)
-        staged_quantities = {row["id"]: _decimal(row.get("shipQuantity") or 0) for row in staged}
-        if (_snapshot(staged) != baseline or staged_quantities != intended
-                or await _latest_shipment(bc, number) != prior):
-            raise ProblemError(409, "Order fulfillment changed while staging the shipment.")
-        return Posting(order["id"], baseline, intended, prior)
-    raise AssertionError("staging did not terminate")
-
-
-async def _reconcile(bc: BusinessCentral, entry: Confirmation, posting: Posting) -> ShipmentResult:
-    expected = {
-        key: replace(line, shipped=line.shipped + posting.intended[key])
-        for key, line in posting.baseline.items()
-    }
-    fully_shipped = all(line.remaining == 0 for line in expected.values() if line.kind == "Item")
+async def _recheck(bc: BusinessCentral, order: dict, baseline: dict[str, ItemBalance],
+                   targets: dict[str, Decimal]) -> dict[str, dict]:
+    current = await _find_order(bc, order["number"])
+    if not current or current["id"] != order["id"]:
+        raise ProblemError(409, detail="The order changed while preparing the shipment.")
+    _check_order(current)
+    if any(current[key] != order[key] for key in ("externalDocumentNumber", "partialShipping")):
+        raise ProblemError(409, detail="The order changed while preparing the shipment.")
     try:
-        rows = await bc.list("salesOrderLines", parent=("salesOrders", posting.order_id))
+        rows = await _lines(bc, current["id"])
     except BusinessCentralNotFound:
-        rows = []
-    if _snapshot(rows) != expected:
-        # A known successful full post can remove the source. A timeout or
-        # disappearance alone is never proof of the intended line changes.
-        if not (entry.action_returned and fully_shipped and not rows):
-            raise _unresolved()
-        if await bc.list("salesOrders", where={"number": entry.order_number}, top=1):
-            raise _unresolved()
-
-    latest = await _latest_shipment(bc, entry.order_number)
-    if not latest or (posting.prior_number is not None and latest <= posting.prior_number):
-        raise _unresolved()
-    # The API has no per-confirmation document link. Exclusive BC fulfillment
-    # access for these orders is required; the adapter lock covers only its callers.
-    return ShipmentResult(entry.order_number, latest, fully_shipped)
+        raise ProblemError(409, detail="The order changed while preparing the shipment.") from None
+    if rows.keys() != targets.keys() or _balances(rows) != baseline:
+        raise ProblemError(409, detail="Order lines changed while preparing the shipment.")
+    return rows
 
 
-async def confirm_shipment(
-    bc: BusinessCentral, state: ShipmentState, number: str, shipment_id: str,
-    fingerprint: str, requested: list[RequestedLine],
-) -> ShipmentResult:
-    async with order_lock(number):
-        entry = state.by_id.get(shipment_id)
-        if entry is not None:
-            if entry.order_number != number or entry.fingerprint != fingerprint:
-                raise ProblemError(409, "This Fabrikam shipment ID belongs to a different confirmation.")
-            if entry.result is not None:
-                return entry.result
-        else:
-            if number in state.blocked_orders:
-                raise _unresolved()
-            # Claim the business ID before awaiting, including across different orders.
-            entry = state.by_id[shipment_id] = Confirmation(number, fingerprint)
+def _unknown_write() -> ProblemError:
+    return ProblemError(503, detail="The shipment write outcome is unknown and requires operator review.")
+
+
+def _definite_rejection(error: BusinessCentralError) -> bool:
+    status = getattr(error, "status", None)
+    return isinstance(status, int) and 400 <= status < 500 and status not in (408, 429)
+
+
+async def _write(attempt: ShipmentAttempt, operation: Awaitable[object]) -> None:
+    # A cancelled or ambiguous write keeps the existing attempt blocked. Reads
+    # never set this flag, including the verification reads between writes.
+    attempt.write_outcome_unknown = True
+    try:
+        await operation
+    except BusinessCentralUncertain:
+        raise _unknown_write() from None
+    except (BusinessCentralNotFound, BusinessCentralPreconditionFailed):
+        attempt.write_outcome_unknown = False
+        raise
+    except BusinessCentralError as exc:
+        if _definite_rejection(exc):
+            attempt.write_outcome_unknown = False
+            raise
+        raise _unknown_write() from None
+    else:
+        attempt.write_outcome_unknown = False
+
+
+async def _stage(bc: BusinessCentral, order: dict, rows: dict[str, dict], attempt: ShipmentAttempt,
+                 values: dict[str, int | float]) -> None:
+    """On 412 recheck the order and balances before one retry."""
+    parent = ("salesOrders", attempt.order_id)
+
+    async def patch(key: str, value: int | float) -> None:
+        await _write(attempt, bc.patch(
+            "salesOrderLines", key, {"shipQuantity": value},
+            etag=rows[key]["@odata.etag"], parent=parent,
+        ))
+
+    for key, value in values.items():
+        if key not in attempt.baseline and _staged(rows[key]) == _ZERO:
+            continue
+        try:
             try:
-                entry.posting = await _stage(bc, state, number, requested)
-            except BaseException:
-                if number not in state.blocked_orders:
-                    del state.by_id[shipment_id]
-                raise
-            # Record the pre-post evidence before sending any action. Errors and
-            # cancellation after this point must never cause another action call.
-            state.blocked_orders.add(number)
-            try:
-                await bc.action("salesOrders", entry.posting.order_id, "shipAndInvoice")
-                entry.action_returned = True  # 204 means both shipping and invoicing.
-            except (BusinessCentralUncertain, TimeoutError):
-                pass
+                await patch(key, value)
+            except BusinessCentralPreconditionFailed:
+                rows = await _recheck(bc, order, attempt.baseline, attempt.targets)
+                await patch(key, value)
+        except (BusinessCentralNotFound, BusinessCentralPreconditionFailed):
+            raise ProblemError(409, detail="An order line changed while preparing the shipment.") from None
+    rows = await _recheck(bc, order, attempt.baseline, attempt.targets)
+    if any(_staged(row) != attempt.targets[key] for key, row in rows.items()):
+        raise ProblemError(409, detail="The staged shipment quantities changed before posting.")
 
-        if entry.posting is None:
-            raise _unresolved()
-        result = await _reconcile(bc, entry, entry.posting)
-        entry.result = result
-        entry.posting = None
-        state.blocked_orders.remove(number)
-        return result
+
+async def _read_posted_result(bc: BusinessCentral, order_number: str, attempt: ShipmentAttempt) -> ShipmentResult:
+    if attempt.result is not None:
+        return attempt.result
+    fully_shipped = all(attempt.expected_shipped(key) == line.ordered for key, line in attempt.baseline.items())
+    expected = {
+        key: ItemBalance(line.sequence, line.sku, line.uom, line.ordered, attempt.expected_shipped(key))
+        for key, line in attempt.baseline.items()
+    }
+    order = await _find_order(bc, order_number)
+    balances_match = fully_shipped if order is None else False
+    if order and order["id"] == attempt.order_id:
+        try:
+            balances_match = _balances(await _lines(bc, attempt.order_id)) == expected
+        except BusinessCentralNotFound:
+            balances_match = fully_shipped and await _find_order(bc, order_number) is None
+    if balances_match:
+        document = await _latest_document(bc, order_number)
+        if document and (attempt.previous_document is None or document > attempt.previous_document):
+            attempt.result = ShipmentResult(order_number, document, fully_shipped)
+            return attempt.result
+    raise ProblemError(503, detail="The posted shipment is not yet visible; retry the original shipment.")
+
+
+async def confirm_shipment(bc: BusinessCentral, attempts: ShipmentAttempts, order_number: str,
+                           shipment_id: str, requested: list[ShipmentLine]) -> ShipmentResult:
+    """The caller holds the order lock through recording the business result."""
+    pending_order = attempts.orders_by_id.get(shipment_id)
+    if pending_order is not None and pending_order != order_number:
+        raise ProblemError(409, detail="This shipment ID is already in use on another order.")
+    pending = attempts.by_order.get(order_number)
+    if pending:
+        if not pending.posting_confirmed:
+            raise _unknown_write()
+        if pending.shipment_id != shipment_id:
+            raise ProblemError(503, detail="An earlier shipment on this order still needs confirmation.")
+        return await _read_posted_result(bc, order_number, pending)
+
+    order = await _find_order(bc, order_number)
+    if order is None:
+        raise ProblemError(404, detail="The order does not exist.")
+    _check_order(order)
+    try:
+        rows = await _lines(bc, order["id"])
+    except BusinessCentralNotFound:
+        raise ProblemError(409, detail="The order changed while preparing the shipment.") from None
+    baseline = _balances(rows)
+    targets = _targets(order, rows, baseline, requested)
+    values = {key: _json_number(value) for key, value in targets.items()}
+    previous = await _latest_document(bc, order_number)
+    attempt = ShipmentAttempt(shipment_id, order["id"], baseline, targets, previous)
+
+    attempts.by_order[order_number] = attempt
+    attempts.orders_by_id[shipment_id] = order_number
+    try:
+        await _stage(bc, order, rows, attempt, values)
+        await _write(attempt, bc.action("salesOrders", order["id"], "shipAndInvoice"))
+        attempt.posting_confirmed = True
+    finally:
+        if not attempt.write_outcome_unknown and not attempt.posting_confirmed:
+            attempts.remove(order_number, shipment_id)
+
+    return await _read_posted_result(bc, order_number, attempt)
