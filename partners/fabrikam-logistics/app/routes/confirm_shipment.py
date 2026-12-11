@@ -1,37 +1,58 @@
-"""Fabrikam shipment wire contract (integration-standards.md#idempotency)."""
+"""Fabrikam shipment contract (integration-standards.md#naming)."""
 
 import asyncio
 import json
 import re
-from datetime import datetime
-from decimal import Decimal
-from typing import Annotated, Literal
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from typing import Annotated, Literal, Never
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, Path, Request
+from fastapi import APIRouter, Depends, Header, Path, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StrictInt,
+    ValidationError,
+    WithJsonSchema,
+    field_validator,
+)
 
 from app.bc_client import BusinessCentral, get_bc
-from app.erp.confirm_shipment import ShipmentLine, ShipmentServices, Tracking
-from app.erp.confirm_shipment import confirm_shipment as confirm_in_erp
+from app.erp.confirm_shipment import ShipmentLine, ShipmentServices, Tracking, confirm_shipment
 from app.errors import ProblemError
 from app.idempotency import IdempotencyStore, get_idempotency_store, run_idempotent
-from app.routes.acknowledge_order import require_post_idempotency_key
+from app.settings import IDEMPOTENCY_HEADER
 
 router = APIRouter()
+_WORK_BUDGET_SECONDS = 9.5
 
 
-def _json_number(value: object) -> object:
-    if type(value) not in (int, float, Decimal):
-        raise ValueError('A JSON number is required.')
-    return value
+def _number(value: object) -> Decimal:
+    if type(value) is int:
+        return Decimal(value)
+    if isinstance(value, Decimal):
+        return value
+    raise ValueError('Expected a JSON number.')
 
 
-PositiveNumber = Annotated[Decimal, BeforeValidator(_json_number), Field(gt=0, allow_inf_nan=False)]
+PositiveDecimal = Annotated[
+    Decimal,
+    BeforeValidator(_number),
+    Field(gt=0, allow_inf_nan=False),
+    WithJsonSchema({'type': 'number', 'exclusiveMinimum': 0}, mode='validation'),
+]
+_UTC_TIMESTAMP = re.compile(
+    r'[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}'
+    r'(?:\.[0-9]+)?(?:[Zz]|\+00:00)'
+)
 
 
 class WireModel(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra='ignore')
+    model_config = ConfigDict(populate_by_name=True, extra='ignore', strict=True)
 
 
 class Carrier(WireModel):
@@ -41,13 +62,13 @@ class Carrier(WireModel):
 
 class Package(WireModel):
     tracking_number: str = Field(alias='trackingNumber', min_length=1, max_length=50)
-    weight_lb: PositiveNumber | None = Field(None, alias='weightLb')
+    weight_lb: PositiveDecimal | None = Field(None, alias='weightLb')
 
 
 class Line(WireModel):
-    line_number: int = Field(alias='lineNumber', strict=True)
+    line_number: StrictInt = Field(alias='lineNumber')
     sku: str
-    quantity_shipped: PositiveNumber = Field(alias='quantityShipped')
+    quantity_shipped: PositiveDecimal = Field(alias='quantityShipped')
 
 
 class ShipmentConfirmation(WireModel):
@@ -59,11 +80,12 @@ class ShipmentConfirmation(WireModel):
 
     @field_validator('shipped_at')
     @classmethod
-    def _utc_timestamp(cls, value: str) -> str:
-        if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}'
-                            r'(?:\.[0-9]+)?(?:[Zz]|\+00:00)', value):
-            raise ValueError('shippedAt must be an RFC 3339 UTC timestamp.')
-        datetime.fromisoformat(value.upper())
+    def check_utc(cls, value: str) -> str:
+        if not _UTC_TIMESTAMP.fullmatch(value):
+            raise ValueError('Expected an RFC 3339 timestamp in UTC.')
+        parsed = datetime.fromisoformat(value.upper())
+        if parsed.utcoffset() != timedelta(0):
+            raise ValueError('Expected an RFC 3339 timestamp in UTC.')
         return value
 
 
@@ -73,53 +95,98 @@ class ShipmentResult(WireModel):
     fully_shipped: bool = Field(alias='fullyShipped')
 
 
-def get_shipment_services(request: Request) -> ShipmentServices | None:
-    """Only deployment composition can enable posting (partner-onboarding-runbook.md#escalation-rules)."""
-    return getattr(request.app.state, 'confirm_shipment_services', None)
+def get_shipment_services() -> ShipmentServices | None:
+    """Unwired deployments fail closed; no package data is dropped."""
+    return None
 
 
-@router.post('/orders/{orderNumber}/shipments', operation_id='confirmShipment',
-             status_code=201, response_model=ShipmentResult,
-             dependencies=[Depends(require_post_idempotency_key)])
-async def confirm_shipment(
-    request: Request,
-    body: ShipmentConfirmation,
-    order_number: Annotated[str, Path(alias='orderNumber', pattern=r'^[A-Z0-9-]{1,20}$')],
-    bc: BusinessCentral = Depends(get_bc),
-    store: IdempotencyStore = Depends(get_idempotency_store),
-    services: ShipmentServices | None = Depends(get_shipment_services),
-) -> JSONResponse:
-    if request.headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'application/json':
-        raise ProblemError(422, 'An application/json body is required.')
+def _request_schema() -> dict:
+    # This schema is embedded in the OpenAPI document, so inline Pydantic's
+    # local definitions rather than emitting references to the document root.
+    schema = ShipmentConfirmation.model_json_schema()
+    definitions = schema.pop('$defs', {})
 
-    # Read original numeric lexemes instead of staging rounded binary floats.
+    def inline(value):
+        if isinstance(value, dict):
+            if '$ref' in value:
+                definition = definitions[value['$ref'].rsplit('/', 1)[-1]]
+                value = {**definition, **{key: item for key, item in value.items() if key != '$ref'}}
+            return {key: inline(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [inline(item) for item in value]
+        return value
+
+    return inline(schema)
+
+
+def _reject_non_json_constant(value: str) -> Never:
+    raise ValueError('A non-JSON numeric constant was supplied.')
+
+
+async def _read_body(request: Request) -> ShipmentConfirmation | None:
+    media_type = request.headers.get('content-type', '').partition(';')[0].strip().lower()
+    if media_type != 'application/json':
+        raise ProblemError(400, detail='Content-Type must be application/json.')
     try:
-        shipment = ShipmentConfirmation.model_validate(json.loads(await request.body(), parse_float=Decimal))
+        payload = json.loads(
+            (await request.body()).decode('utf-8'),
+            parse_float=Decimal,
+            parse_constant=_reject_non_json_constant,
+        )
+    except (ValueError, InvalidOperation, RecursionError):
+        raise ProblemError(400, detail='Malformed JSON body.') from None
+    try:
+        return ShipmentConfirmation.model_validate(payload)
     except ValidationError:
-        raise ProblemError(422, 'The shipment body failed validation.') from None
-    # The template logger gets only informational fields, including on replay.
-    request.state.informational = {
-        'fabrikamShipmentId': shipment.fabrikam_shipment_id,
-        'shippedAt': shipment.shipped_at,
-        'packages': [package.model_dump(mode='json', by_alias=True, include={'weight_lb'}, exclude_unset=True)
-                     for package in shipment.packages],
-    }
+        return None
 
-    async def run() -> JSONResponse:
-        if services is None:
-            raise ProblemError(503, 'Shipment confirmation is not available.')
-        try:
-            async with asyncio.timeout(9):
-                result = await confirm_in_erp(
-                    bc, services, order_number, shipment.fabrikam_shipment_id,
-                    tuple(ShipmentLine(line.line_number, line.sku, line.quantity_shipped) for line in shipment.lines),
-                    Tracking(shipment.carrier.code, shipment.carrier.service,
-                             tuple(package.tracking_number for package in shipment.packages)),
+
+@router.post(
+    '/orders/{orderNumber}/shipments', operation_id='confirmShipment', status_code=201,
+    response_model=ShipmentResult,
+    openapi_extra={
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': _request_schema()}}},
+    },
+)
+async def confirm_shipment_route(
+    request: Request,
+    order_number: Annotated[str, Path(alias='orderNumber', pattern=r'^[A-Z0-9-]{1,20}$')],
+    _idempotency_key: Annotated[UUID, Header(alias=IDEMPOTENCY_HEADER)],
+    bc: Annotated[BusinessCentral, Depends(get_bc)],
+    store: Annotated[IdempotencyStore, Depends(get_idempotency_store)],
+    services: Annotated[ShipmentServices | None, Depends(get_shipment_services)],
+) -> Response:
+    """Use transport idempotency before ERP work (integration-standards.md#idempotency)."""
+    if len(request.headers.getlist(IDEMPOTENCY_HEADER)) != 1:
+        raise ProblemError(400, detail='Supply exactly one Idempotency-Key.')
+
+    try:
+        async with asyncio.timeout(_WORK_BUDGET_SECONDS):
+            body = await _read_body(request)
+            if body is not None:
+                # Expose only approved informational values to the request logger.
+                request.state.informational = {
+                    'fabrikamShipmentId': body.fabrikam_shipment_id,
+                    'shippedAt': body.shipped_at,
+                    'weightLb': [str(package.weight_lb) if package.weight_lb is not None else None
+                                 for package in body.packages],
+                }
+
+            async def run() -> JSONResponse:
+                if body is None:
+                    raise ProblemError(422, detail='The shipment confirmation body is invalid.')
+                if services is None:
+                    raise ProblemError(503, detail='Shipment confirmation is not configured.')
+                result = await confirm_shipment(
+                    bc, services, order_number, body.fabrikam_shipment_id,
+                    tuple(ShipmentLine(line.line_number, line.sku, line.quantity_shipped) for line in body.lines),
+                    Tracking(body.carrier.code, body.carrier.service,
+                             tuple(package.tracking_number for package in body.packages)),
                 )
-        except TimeoutError:
-            raise ProblemError(503, 'Shipment processing timed out; retry with the same key.') from None
-        response = ShipmentResult(order_number=result.order_number, shipment_number=result.shipment_number,
-                                  fully_shipped=result.fully_shipped)
-        return JSONResponse(status_code=201, content=response.model_dump(by_alias=True))
+                response = ShipmentResult(order_number=result.order_number, shipment_number=result.shipment_number,
+                                          fully_shipped=result.fully_shipped)
+                return JSONResponse(status_code=201, content=response.model_dump(by_alias=True))
 
-    return await run_idempotent(request, store, 'confirmShipment', run)
+            return await run_idempotent(request, store, 'confirmShipment', run)
+    except TimeoutError:
+        raise ProblemError(503, detail='Shipment confirmation could not be completed in time.') from None

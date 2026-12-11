@@ -1,14 +1,7 @@
-"""Acknowledge a sales order without replacing an existing reference.
-
-See bc-api-playbook.md#external-document-no and
-integration-standards.md#concurrency.
-"""
-
-from typing import Any
+"""Acknowledge a sales order without overwriting its existing reference."""
 
 from app.bc_client import (
     BusinessCentral,
-    BusinessCentralError,
     BusinessCentralNotFound,
     BusinessCentralPreconditionFailed,
     BusinessCentralUncertain,
@@ -16,67 +9,71 @@ from app.bc_client import (
 from app.errors import ProblemError
 from app.locks import order_lock
 
-_ORDERS = "salesOrders"
-_REFERENCE = "externalDocumentNumber"
 
-
-async def _find_order(bc: BusinessCentral, order_number: str) -> dict[str, Any]:
-    rows = await bc.list(_ORDERS, where={"number": order_number}, top=1)
-    if not rows:
-        raise ProblemError(404, detail="Order not found.")
-    return rows[0]
-
-
-def _needs_update(order: dict[str, Any], fabrikam_order_id: str) -> bool:
-    reference = order[_REFERENCE]
-    if reference == fabrikam_order_id:
-        return False
-    if reference != "":
-        raise ProblemError(409, detail="The order already has a different reference.")
-    return True
-
-
-async def _reconcile_acknowledgement(
-    bc: BusinessCentral, order_id: str, fabrikam_order_id: str
+async def _confirm_uncertain_write(
+    bc: BusinessCentral, order_id: str, order_number: str, fabrikam_order_id: str
 ) -> None:
-    """Read by immutable ID and return success only if the reference is confirmed."""
-    detail = "The acknowledgement could not be confirmed."
+    """Reconcile by reading; never repeat an ambiguous write in this attempt."""
     try:
-        order = await bc.get(_ORDERS, order_id)
-    except BusinessCentralError as exc:
-        raise ProblemError(503, detail=detail) from exc
-    if order[_REFERENCE] != fabrikam_order_id:
-        raise ProblemError(503, detail=detail)
+        current = await bc.get("salesOrders", order_id)
+    except BusinessCentralNotFound:
+        current = None
+
+    if (
+        current is not None
+        and current["number"] == order_number
+        and current["externalDocumentNumber"] == fabrikam_order_id
+    ):
+        return
+    raise ProblemError(503, detail="The acknowledgement could not be confirmed.")
 
 
 async def acknowledge_order(
     bc: BusinessCentral, order_number: str, fabrikam_order_id: str
 ) -> None:
-    """Hold the template order lock through the write and any reconciliation."""
+    """Apply the blank-only rule in bc-api-playbook.md#external-document-no.
+
+    Hold the template order lock through lookup, PATCH, and any read-back.
+    A stale ETag permits one retry under integration-standards.md#concurrency.
+    """
     async with order_lock(order_number):
         try:
-            order = await _find_order(bc, order_number)
-            order_id = order["id"]
-            for attempt in range(2):
-                if not _needs_update(order, fabrikam_order_id):
-                    return
-                try:
-                    await bc.patch(
-                        _ORDERS,
-                        order_id,
-                        {_REFERENCE: fabrikam_order_id},
-                        etag=order["@odata.etag"],
-                    )
-                except BusinessCentralPreconditionFailed as exc:
-                    if attempt == 1:
-                        raise ProblemError(
-                            409, detail="The order changed during acknowledgement."
-                        ) from exc
-                    order = await bc.get(_ORDERS, order_id)
-                except BusinessCentralUncertain:
-                    await _reconcile_acknowledgement(bc, order_id, fabrikam_order_id)
-                    return
-                else:
-                    return
-        except BusinessCentralNotFound as exc:
-            raise ProblemError(404, detail="Order not found.") from exc
+            await _acknowledge_locked(bc, order_number, fabrikam_order_id)
+        except BusinessCentralNotFound:
+            raise ProblemError(404, detail="Order not found.") from None
+
+
+async def _acknowledge_locked(
+    bc: BusinessCentral, order_number: str, fabrikam_order_id: str
+) -> None:
+    orders = await bc.list("salesOrders", where={"number": order_number})
+    current = next((row for row in orders if row["number"] == order_number), None)
+    if current is None:
+        raise ProblemError(404, detail="Order not found.")
+    order_id = current["id"]
+
+    for attempt in range(2):
+        if current["number"] != order_number:
+            raise ProblemError(404, detail="Order not found.")
+        reference = current["externalDocumentNumber"]
+        if reference == fabrikam_order_id:
+            return
+        if reference != "":
+            raise ProblemError(409, detail="The order already has a different reference.")
+
+        try:
+            await bc.patch(
+                "salesOrders",
+                order_id,
+                {"externalDocumentNumber": fabrikam_order_id},
+                etag=current["@odata.etag"],
+            )
+        except BusinessCentralPreconditionFailed:
+            if attempt == 1:
+                raise ProblemError(409, detail="The order changed during acknowledgement.") from None
+            current = await bc.get("salesOrders", order_id)
+        except BusinessCentralUncertain:
+            await _confirm_uncertain_write(bc, order_id, order_number, fabrikam_order_id)
+            return
+        else:
+            return

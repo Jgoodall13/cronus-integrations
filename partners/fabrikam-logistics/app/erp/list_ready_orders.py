@@ -1,165 +1,183 @@
-"""Read and map released, unacknowledged orders (bc-api-playbook.md#ready-orders)."""
+"""Map released, unacknowledged Business Central orders (bc-api-playbook.md#ready-orders)."""
 
-import base64
 import re
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
+from uuid import UUID
 
-from app.bc_client import BusinessCentral, BusinessCentralNotFound
+from app.bc_client import BusinessCentral
 
-ORDER_NUMBER_PATTERN = r"^[A-Z0-9-]{1,20}$"
+# ISO 3166-1 alpha-2 assignments, plus explicit aliases below. Do not infer
+# the destination from an address, a country name, or an arbitrary prefix.
+_ISO_ALPHA2 = frozenset("""
+AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ
+BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ
+CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ
+DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR
+GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY
+HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP
+KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY
+MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ
+NA NC NE NF NG NI NL NO NP NR NU NZ OM
+PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW
+SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ
+TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ
+UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW
+""".split())
+_COUNTRY_ALIASES = {
+    "AUS": "AU", "CAN": "CA", "CHN": "CN", "DEU": "DE", "FRA": "FR",
+    "GBR": "GB", "IRL": "IE", "JPN": "JP", "MEX": "MX", "NZL": "NZ",
+    "UK": "GB", "USA": "US",
+}
+_EMAIL_ATOM = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+_DNS_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_EMAIL = re.compile(rf"{_EMAIL_ATOM}(?:\.{_EMAIL_ATOM})*@{_DNS_LABEL}(?:\.{_DNS_LABEL})+")
 
-
-class InvalidReadyOrder(ValueError):
-    """A Business Central record cannot be represented by this operation."""
-
-
-def _date(value: object) -> date:
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
-        raise InvalidReadyOrder()
-    try:
-        result = date.fromisoformat(value)
-    except ValueError:
-        raise InvalidReadyOrder() from None
-    if result == date.min:
-        raise InvalidReadyOrder()
-    return result
-
-
-@dataclass(frozen=True, order=True)
-class ReadyPosition:
-    order_date: date
-    order_number: str
-
-    def encode(self) -> str:
-        payload = f"1:{self.order_date.isoformat()}:{self.order_number}".encode("ascii")
-        return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
-
-    @classmethod
-    def decode(cls, token: str) -> "ReadyPosition":
-        """Decode a scan position only; it is never a Business Central URL or filter."""
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,512}", token):
-            raise ValueError()
-        payload = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode("ascii")
-        version, day, number = payload.split(":")
-        if version != "1" or not re.fullmatch(ORDER_NUMBER_PATTERN, number):
-            raise ValueError()
-        position = cls(_date(day), number)
-        if position.encode() != token:
-            raise ValueError()
-        return position
+Position = tuple[date, str]
 
 
-def _position(header: dict) -> ReadyPosition:
-    number = header.get("number")
-    if not isinstance(number, str):
-        raise InvalidReadyOrder()
-    return ReadyPosition(_date(header.get("orderDate")), number)
+class SourceDataError(Exception):
+    """Carry only a fixed diagnostic stage and a non-personal ERP record ID."""
+
+    def __init__(self, record_id: object, stage: str) -> None:
+        try:
+            self.record_id = str(UUID(record_id)) if isinstance(record_id, str) else None
+        except ValueError:
+            self.record_id = None
+        self.stage = stage
+        super().__init__(stage)
 
 
-def _number(value: object) -> Decimal:
-    if type(value) not in (int, float, Decimal):
-        raise InvalidReadyOrder()
-    result = Decimal(str(value))
-    if not result.is_finite():
-        raise InvalidReadyOrder()
-    return result
+@dataclass(frozen=True)
+class ReadyOrder:
+    position: Position
+    record_id: str
+    data: dict
 
 
-def _outstanding(rows: list[dict]) -> list[tuple[dict, Decimal]]:
-    """Check item balances rather than relying on a header flag."""
-    lines = []
-    with localcontext() as context:
-        # Allow subtraction at Business Central decimal precision, even across signs.
-        context.prec = 64
-        for row in rows:
-            if row.get("lineType") != "Item":
-                continue
-            remaining = _number(row.get("quantity")) - _number(row.get("shippedQuantity"))
-            if remaining > 0:
-                lines.append((row, remaining))
-    return lines
+def _required_date(value: object) -> date:
+    if not isinstance(value, str):
+        raise ValueError
+    parsed = date.fromisoformat(value)
+    if parsed == date.min or value != parsed.isoformat():
+        raise ValueError
+    return parsed
 
 
 def _blank_to_none(value: object) -> object:
     return None if isinstance(value, str) and not value.strip() else value
 
 
-def _order(header: dict, position: ReadyPosition, lines: list[tuple[dict, Decimal]]) -> dict:
-    """Map only contract data; use the speed fallback (bc-api-playbook.md#shipment-methods)."""
-    delivery = header.get("requestedDeliveryDate")
-    country = header.get("shipToCountry")
-    if not isinstance(country, str) or not re.fullmatch(r"[A-Za-z]{2}", country.strip()):
-        raise InvalidReadyOrder()
+def _country(value: object) -> str:
+    if not isinstance(value, str) or not value.isascii():
+        raise ValueError
+    code = value.strip().upper()
+    code = _COUNTRY_ALIASES.get(code, code)
+    if code not in _ISO_ALPHA2:
+        raise ValueError
+    return code
+
+
+def _usable_email(value: object) -> str | None:
+    # Accept plain ASCII mailbox addresses, not display names or comments.
+    if isinstance(value, str):
+        address = value.strip()
+        if len(address) <= 254 and _EMAIL.fullmatch(address) and address.index("@") <= 64:
+            return address
+    return None
+
+
+def _map_line(line: dict) -> dict | None:
+    if line["lineType"] != "Item":
+        return None
+    ordered = Decimal(str(line["quantity"]))
+    shipped = Decimal(str(line["shippedQuantity"]))
+    if not ordered.is_finite() or not shipped.is_finite():
+        raise ValueError
+    # Enough precision to subtract across the range and scale of BC decimals.
+    with localcontext(prec=64):
+        outstanding = ordered - shipped
+    if outstanding <= 0:
+        return None
+    return {
+        "line_number": line["sequence"],
+        "sku": line["lineObjectNumber"],
+        "description": _blank_to_none(line.get("description")),
+        "quantity": outstanding,
+        "unit_of_measure": line["unitOfMeasureCode"],
+    }
+
+
+def _map_order(header: dict, position: Position, lines: list[dict]) -> dict:
+    delivery_date = header.get("requestedDeliveryDate")
+    data = {
+        "order_number": position[1],
+        "order_date": position[0],
+        "requested_delivery_date": (
+            None if delivery_date in (None, "", "0001-01-01") else _required_date(delivery_date)
+        ),
+        "service_level": "STANDARD",  # bc-api-playbook.md#shipment-methods
+        "allow_partial_shipment": header["partialShipping"],
+        "customer": {"number": header["customerNumber"], "name": header["customerName"]},
+        "ship_to": {
+            "name": header["shipToName"],
+            "address_line_1": header["shipToAddressLine1"],
+            "address_line_2": _blank_to_none(header.get("shipToAddressLine2")),
+            "city": header["shipToCity"],
+            "state": _blank_to_none(header.get("shipToState")),
+            "postal_code": header["shipToPostCode"],
+            "country": _country(header["shipToCountry"]),
+        },
+        "lines": lines,
+    }
     contact = {
         "name": _blank_to_none(header.get("shipToContact")),
         "phone": _blank_to_none(header.get("phoneNumber")),
-        "email": _blank_to_none(header.get("email")),
-    }
-    order = {
-        "order_number": position.order_number,
-        "order_date": position.order_date,
-        "requested_delivery_date": None if delivery in (None, "0001-01-01") else _date(delivery),
-        "service_level": "STANDARD",
-        "allow_partial_shipment": header.get("partialShipping"),
-        "customer": {"number": header.get("customerNumber"), "name": header.get("customerName")},
-        "ship_to": {
-            "name": header.get("shipToName"),
-            "address_line_1": header.get("shipToAddressLine1"),
-            "address_line_2": _blank_to_none(header.get("shipToAddressLine2")),
-            "city": header.get("shipToCity"),
-            "state": _blank_to_none(header.get("shipToState")),
-            "postal_code": header.get("shipToPostCode"),
-            "country": country.strip().upper(),
-        },
-        "lines": [
-            {
-                "line_number": row.get("sequence"),
-                "sku": row.get("lineObjectNumber"),
-                "description": _blank_to_none(row.get("description")),
-                "quantity": remaining,
-                "unit_of_measure": row.get("unitOfMeasureCode"),
-            }
-            for row, remaining in lines
-        ],
+        "email": _usable_email(header.get("email")),
     }
     if any(value is not None for value in contact.values()):
-        order["contact"] = contact
-    return order
+        data["contact"] = contact
+    return data
 
 
-async def list_ready_orders(
-    bc: BusinessCentral, limit: int, after: ReadyPosition | None
-) -> tuple[list[dict], ReadyPosition | None]:
-    """Rescan the live ready set and resume strictly after (date, number)."""
+async def read_ready_orders(
+    bc: BusinessCentral, *, limit: int, after: Position | None
+) -> list[ReadyOrder]:
+    """Return up to limit + 1 candidates; the extra candidate is lookahead."""
+    # The shared interface provides equality filters and follows ERP paging.
+    # Scan matching headers locally rather than pushing a fabricated range
+    # filter or storing a live offset in the partner cursor.
     headers = await bc.list(
         "salesOrders",
         where={"status": "Open", "externalDocumentNumber": ""},
         orderby="orderDate asc, number asc",
     )
-    # Use the same lexicographic ordering for both sorting and cursor comparisons,
-    # independent of the server's collation for equal dates.
-    positioned = [(_position(header), header) for header in headers]
-    positioned.sort(key=lambda entry: entry[0])
-    orders: list[dict] = []
-    last: ReadyPosition | None = None
-    for position, header in positioned:
-        if after is not None and position <= after:
-            continue
-        order_id = header.get("id")
-        if not isinstance(order_id, str) or not order_id:
-            raise InvalidReadyOrder()
+    positioned = []
+    for header in headers:
+        record_id = header.get("id")
         try:
-            rows = await bc.list("salesOrderLines", parent=("salesOrders", order_id))
-        except BusinessCentralNotFound:
-            # The order may have disappeared since the header read; this is not a snapshot.
-            continue
-        lines = _outstanding(rows)
-        if not lines:
-            continue
-        if len(orders) == limit:
-            return orders, last
-        orders.append(_order(header, position, lines))
-        last = position
-    return orders, None
+            number = header["number"]
+            if not isinstance(number, str) or not isinstance(record_id, str) or not record_id:
+                raise ValueError
+            position = (_required_date(header["orderDate"]), number)
+        except (KeyError, ValueError):
+            raise SourceDataError(record_id, "header_position") from None
+        if after is None or position > after:
+            positioned.append((position, record_id, header))
+    positioned.sort(key=lambda entry: entry[0])
+
+    candidates = []
+    for position, record_id, header in positioned:
+        rows = await bc.list("salesOrderLines", parent=("salesOrders", record_id))
+        try:
+            lines = [mapped for row in rows if (mapped := _map_line(row)) is not None]
+            if not lines:
+                continue
+            data = _map_order(header, position, lines)
+        except (KeyError, ValueError, InvalidOperation, OverflowError):
+            raise SourceDataError(record_id, "order_mapping") from None
+        candidates.append(ReadyOrder(position, record_id, data))
+        if len(candidates) > limit:
+            break
+    return candidates
