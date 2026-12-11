@@ -1,10 +1,10 @@
 # Fabrikam Logistics adapter
 
-CRONUS USA's integration for Fabrikam Logistics (3PL): Enable Fabrikam Logistics to pull released sales orders, acknowledge them with its own order IDs, and confirm shipments.
+CRONUS USA's integration for Fabrikam Logistics (3PL): Let Fabrikam Logistics pull released sales orders, acknowledge them with its own order IDs, and confirm shipments.
 
 Built by the ERP Integrator on the CRONUS adapter template, from `Fabrikam Connect - Client Order API` v1.4.0
 (`contract/fabrikam-logistics.openapi.yaml`). The review panel's verdict: **REJECTED** after 3
-round(s), 11 blocking finding(s) raised and addressed in review. Mappings, gaps and decisions are in
+round(s), 10 blocking finding(s) raised and addressed in review. Mappings, gaps and decisions are in
 [`integration.yaml`](integration.yaml).
 
 ## Endpoints
@@ -15,8 +15,8 @@ needs `Idempotency-Key`.
 | Endpoint | Operation | Purpose |
 |---|---|---|
 | `GET /fabrikam/v1/orders` | `listReadyOrders` | List orders ready for Fabrikam to fulfil. |
-| `POST /fabrikam/v1/orders/{orderNumber}/acknowledgement` | `acknowledgeOrder` | Record Fabrikam's order ID once Fabrikam accepts the client's order into its WMS. |
-| `POST /fabrikam/v1/orders/{orderNumber}/shipments` | `confirmShipment` | Confirm that some or all of an order has shipped from Fabrikam's warehouse. |
+| `POST /fabrikam/v1/orders/{orderNumber}/acknowledgement` | `acknowledgeOrder` | Record Fabrikam's order ID against the client's order after Fabrikam accepts it into its WMS. |
+| `POST /fabrikam/v1/orders/{orderNumber}/shipments` | `confirmShipment` | Confirm that some or all of an order has shipped, including line quantities, carrier, and package tracking. |
 
 Errors are RFC 9457 problem details (`application/problem+json`).
 
@@ -52,11 +52,11 @@ Fabrikam Logistics runs these against the test endpoint, with separately issued 
 
 ## Known limitations and decisions
 
-- The contract requires recording the carrier and one tracking number per package, but standard API v2.0 exposes neither the carrier/service fields nor Package Tracking No. on salesOrders or salesShipments. The underlying headers have only one Package Tracking No. field, so exposing it alone would not support multiple packages. **Decision:** Engineer accepted the recommendation: Choose the custom AL API so the shipment record meets the contract without losing tracking numbers; keep the partner card in Needs Engineer under escalation rule 1 until the engineer decides.
+- Fabrikam requires recording carrier, optional carrier service, and one tracking number per package on shipment confirmation. Sales Header and Sales Shipment Header have shipping-agent fields and a single tracking text field, but API v2.0 exposes none of them and the header cannot represent multiple packages. **Decision:** Engineer accepted the recommendation: Choose the custom AL API because the contract calls for recording every package's tracking number; use the v1 drop option only if Fabrikam explicitly accepts the limitation.
 
 ## Open questions
 
-- What namespace should POST idempotency keys use across routes and orders, and which 5xx results should be replayed versus allowing a retry after reconciliation establishes that no write committed?
+- What Idempotency-Key scope does Fabrikam expect across POST routes and order numbers, what response should a concurrent same-key request receive if the first is still running at the deadline, and may a same-key retry resume after a transient 5xx when no ERP write committed?
 - Is fabrikamShipmentId unique per order or across all Fabrikam orders?
-- What validation outcome should the shipment API use for an unknown lineNumber, a mismatched SKU or a repeated lineNumber within one request?
-- What stable tie-breaker should follow orderDate, and what pagination consistency does Fabrikam expect when orders enter or leave the ready list between pages?
+- Can Fabrikam accept orderNumber as the same-date tie-breaker and live keyset pagination that skips orders removed from the ready list and picks up newly eligible orders before the cursor on the next poll?
+- Should unknown line numbers, mismatched SKUs, and repeated line numbers all be rejected with 422, or does Fabrikam expect duplicate entries to be combined before quantity validation?

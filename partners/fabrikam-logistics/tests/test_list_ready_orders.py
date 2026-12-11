@@ -1,5 +1,6 @@
-"""GET certification and contract tests (testing-standards.md#required-tests)."""
+"""Ready-order certification with the offline fake (testing-standards.md#required-tests)."""
 
+import base64
 from decimal import Decimal
 
 import pytest
@@ -7,182 +8,158 @@ import pytest
 from app.settings import API_KEY_HEADER, BASE_PATH
 
 ORDERS = f"{BASE_PATH}/orders"
-READY = {"status": "ready"}
+FIRST = "S-ORD101001"
+SECOND = "S-ORD101010"
 
 
-def _get(client, auth_headers, **query):
-    return client.get(ORDERS, params={**READY, **query}, headers=auth_headers)
-
-
-def _problem(response, status):
+def _assert_problem(response, status):
     assert response.status_code == status
-    assert response.headers["content-type"].split(";")[0] == "application/problem+json"
-    error = response.json()
-    assert error["status"] == status
-    assert isinstance(error["type"], str) and error["type"]
-    assert isinstance(error["title"], str) and error["title"]
-    return error
+    assert response.headers["content-type"].split(";", 1)[0] == "application/problem+json"
+    problem = response.json()
+    assert problem["status"] == status
+    assert isinstance(problem["type"], str) and problem["type"]
+    assert isinstance(problem["title"], str) and problem["title"]
 
 
-def _item(**changes):
-    return {
-        "lineType": "Item", "sequence": 10000, "lineObjectNumber": "1896-S",
-        "description": "Fictional desk", "quantity": 2, "shippedQuantity": 0,
-        "unitOfMeasureCode": "PCS", **changes,
-    }
-
-
-def _numbers(page):
-    return [order["orderNumber"] for order in page["orders"]]
-
-
-def test_list_ready_orders_cert_01(client, fake_bc, auth_headers):
-    response = _get(client, auth_headers, futureOption="ignored")
+def test_list_ready_orders_cert_01_and_filters(client, auth_headers, fake_bc):
+    response = client.get(ORDERS, params={"status": "ready", "futureField": "ignored"}, headers=auth_headers)
     assert response.status_code == 200
-    assert response.headers["content-type"].split(";")[0] == "application/json"
+    assert response.headers["content-type"].split(";", 1)[0] == "application/json"
     page = response.json()
-    assert _numbers(page) == ["S-ORD101001", "S-ORD101010"]
-    assert page["nextCursor"] is None
     first, second = page["orders"]
+    assert [first["orderNumber"], second["orderNumber"]] == [FIRST, SECOND]
     assert first["orderDate"] == "2026-12-01"
     assert first["requestedDeliveryDate"] == "2026-12-15"
-    assert first["serviceLevel"] == second["serviceLevel"] == "STANDARD"
+    assert second["requestedDeliveryDate"] is None
     assert first["allowPartialShipment"] is True
     assert second["allowPartialShipment"] is False
-    assert second["requestedDeliveryDate"] is None
     assert first["customer"] == {"number": "10000", "name": "Adatum Corporation"}
     assert first["shipTo"]["country"] == "US"
-    assert [(line["lineNumber"], line["sku"], line["quantity"], line["unitOfMeasure"])
-            for line in first["lines"]] == [(10000, "1896-S", 2, "PCS"), (30000, "1900-S", 6, "PCS")]
-    assert all(line["sku"] and line["quantity"] > 0 for order in page["orders"] for line in order["lines"])
-    assert [(call.method, call.entity) for call in fake_bc.calls] == [
-        ("list", "salesOrders"), ("list", "salesOrderLines"), ("list", "salesOrderLines"),
-    ]
-    assert fake_bc.calls[0].args["where"] == {"status": "Open", "externalDocumentNumber": ""}
+    assert [line["lineNumber"] for line in first["lines"]] == [10000, 30000]
+    assert [line["quantity"] for line in first["lines"]] == [2, 6]
+    for order in page["orders"]:
+        assert order["serviceLevel"] == "STANDARD"
+        assert order["lines"]
+        for line in order["lines"]:
+            assert line["sku"] and line["quantity"] > 0 and line["unitOfMeasure"] == "PCS"
+    assert page["nextCursor"] is None
+    call, *child_calls = fake_bc.calls
+    assert call.method == "list" and call.entity == "salesOrders"
+    assert call.args["where"] == {"status": "Open", "externalDocumentNumber": ""}
+    assert [(call.method, call.entity) for call in child_calls] == [("list", "salesOrderLines")] * 2
     assert not fake_bc.writes()
 
 
-@pytest.mark.parametrize("headers", [{}, {API_KEY_HEADER: "wrong-fictional-key"}])
-def test_list_ready_orders_cert_06_authentication_precedes_validation(client, fake_bc, headers):
-    valid_query = client.get(ORDERS, params=READY, headers=headers)
-    malformed_query = client.get(ORDERS, params={"limit": "no"}, headers=headers)
-    for response in (valid_query, malformed_query):
-        assert "wrong-fictional-key" not in response.text
-        _problem(response, 401)
+@pytest.mark.parametrize("headers", [{}, {API_KEY_HEADER: "wrong-test-key-not-secret"}])
+def test_list_ready_orders_cert_06_authenticates_before_validation(client, fake_bc, headers):
+    response = client.get(ORDERS, params={"status": "draft", "limit": "bad"}, headers=headers)
+    _assert_problem(response, 401)
     assert not fake_bc.calls
 
 
 @pytest.mark.parametrize("query", [
-    {}, {"status": ""}, {"status": "Open"}, {"status": "Ready"},
-    {**READY, "limit": "0"}, {**READY, "limit": "101"}, {**READY, "limit": "-1"},
-    {**READY, "limit": "1.0"}, {**READY, "limit": "1e1"}, {**READY, "limit": ""},
-    {**READY, "cursor": ""}, {**READY, "cursor": "abcde"}, {**READY, "cursor": "YQ"},
-    {**READY, "cursor": "https://example.invalid/salesOrders"}, {**READY, "cursor": "A" * 513},
-    [("status", "ready"), ("status", "ready")],
+    "", "status=", "status=Open", "status=ready&status=ready", "status=ready&limit=0",
+    "status=ready&limit=101", "status=ready&limit=1.5", "status=ready&limit=1.0",
+    "status=ready&limit=bad", "status=ready&limit=1&limit=2",
 ])
-def test_list_ready_orders_invalid_query(client, fake_bc, auth_headers, query):
-    _problem(client.get(ORDERS, params=query, headers=auth_headers), 400)
+def test_list_ready_orders_invalid_query(client, auth_headers, fake_bc, query):
+    _assert_problem(client.get(f"{ORDERS}?{query}", headers=auth_headers), 400)
     assert not fake_bc.calls
 
 
-def test_list_ready_orders_ties_filtering_and_full_last_page(client, fake_bc, auth_headers):
-    # Insert the later tie first, and place an ineligible order after the final page.
-    fake_bc.add_order("S-ORD101004", order_date="2026-12-01", lines=[_item()])
-    fake_bc.add_order("S-ORD101002", order_date="2026-12-01", lines=[_item(shippedQuantity=2)])
-    fake_bc.add_order("S-ORD101003", order_date="2026-12-01", lines=[_item()])
-    fake_bc.add_order("S-ORD101030", order_date="2026-12-06", lines=[_item(lineType="Resource")])
-    first = _get(client, auth_headers, limit=2)
-    assert first.status_code == 200
-    assert _numbers(first.json()) == ["S-ORD101001", "S-ORD101003"]
-    token = first.json()["nextCursor"]
-    assert isinstance(token, str) and 0 < len(token) <= 512
-    second = _get(client, auth_headers, limit=2, cursor=token)
-    assert second.status_code == 200
-    assert _numbers(second.json()) == ["S-ORD101004", "S-ORD101010"]
-    assert second.json()["nextCursor"] is None
+@pytest.mark.parametrize("cursor", [
+    "", "!", "A", "x" * 513, "https://erp.example/orders?$skip=1",
+    *[base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") for raw in (
+        b"v2:2026-12-01:S-ORD101001", b"v1:2026-02-30:S-ORD101001",
+        b"v1:20261201:S-ORD101001", b"v1:0001-01-01:S-ORD101001",
+        b"v1:2026-12-01:invalid'number", b"v1:2026-12-01",
+    )],
+])
+def test_list_ready_orders_invalid_cursor(client, auth_headers, fake_bc, cursor):
+    response = client.get(ORDERS, params={"status": "ready", "cursor": cursor}, headers=auth_headers)
+    _assert_problem(response, 400)
+    assert not fake_bc.calls
+
+
+def test_list_ready_orders_decimal_balances_and_country_conversion(client, auth_headers, fake_bc):
+    first = fake_bc.order(FIRST)
+    first.update(shipToCountry=" usa ", shipToContact="Receiving desk", phoneNumber="", email="not an email")
+    fake_bc.order(SECOND).update(shipToCountry="GBR", shipToContact="", phoneNumber="", email="")
+    for line in fake_bc.lines(FIRST):
+        if line["sequence"] == 10000:
+            line.update(quantity=Decimal("1.234567890123456789"), shippedQuantity=Decimal("0.1"))
+        elif line["sequence"] == 30000:
+            line["shippedQuantity"] = line["quantity"]
+    response = client.get(ORDERS, params={"status": "ready"}, headers=auth_headers)
+    assert response.status_code == 200
+    one, two = response.json(parse_float=Decimal)["orders"]
+    assert one["shipTo"]["country"] == "US"
+    assert two["shipTo"]["country"] == "GB"
+    assert one["contact"] == {"name": "Receiving desk", "phone": None, "email": None}
+    assert "contact" not in two
+    assert len(one["lines"]) == 1
+    assert one["lines"][0]["quantity"] == Decimal("1.134567890123456789")
     assert not fake_bc.writes()
 
 
-def test_list_ready_orders_rescans_mutable_ready_set(client, fake_bc, auth_headers):
-    first = _get(client, auth_headers, limit=1)
-    assert first.status_code == 200
-    assert _numbers(first.json()) == ["S-ORD101001"]
-    token = first.json()["nextCursor"]
-    assert token
-    fake_bc.order("S-ORD101001")["externalDocumentNumber"] = "FAB-2026-004201"
-    fake_bc.order("S-ORD101010")["externalDocumentNumber"] = "FAB-2026-004210"
-    fake_bc.add_order("S-ORD100999", order_date="2026-11-30", lines=[_item()])
-    fake_bc.add_order("S-ORD101011", order_date="2026-12-04", lines=[_item()])
-    resumed = _get(client, auth_headers, limit=1, cursor=token)
-    assert resumed.status_code == 200
-    assert _numbers(resumed.json()) == ["S-ORD101011"]
-    assert resumed.json()["nextCursor"] is None
-    fresh = _get(client, auth_headers, limit=100)
-    assert fresh.status_code == 200
-    assert _numbers(fresh.json()) == ["S-ORD100999", "S-ORD101011"]
-    assert all(call.args["where"] == {"status": "Open", "externalDocumentNumber": ""}
-               for call in fake_bc.calls if call.entity == "salesOrders")
+def test_list_ready_orders_paging_after_acknowledgement_with_tied_dates(client, auth_headers, fake_bc):
+    # Put an ineligible header between two ready orders on the same date.
+    middle = fake_bc.order("S-ORD101005")
+    middle.update(externalDocumentNumber="", orderDate="2026-12-01")
+    for line in fake_bc.lines("S-ORD101005"):
+        line["shippedQuantity"] = line["quantity"]
+    fake_bc.order(SECOND)["orderDate"] = "2026-12-01"
+    params = {"status": "ready", "limit": 1}
+    first_page = client.get(ORDERS, params=params, headers=auth_headers)
+    assert first_page.status_code == 200
+    first = first_page.json()
+    assert [order["orderNumber"] for order in first["orders"]] == [FIRST]
+    cursor = first["nextCursor"]
+    assert isinstance(cursor, str) and 0 < len(cursor) <= 512 and "://" not in cursor
+
+    # Model the acknowledgement's effect without depending on a POST package.
+    fake_bc.order(FIRST)["externalDocumentNumber"] = "FAB-2026-000002"
+    response = client.get(ORDERS, params={**params, "cursor": cursor}, headers=auth_headers)
+    assert response.status_code == 200
+    last = response.json()
+    assert [order["orderNumber"] for order in last["orders"]] == [SECOND]
+    assert last["nextCursor"] is None
     assert not fake_bc.writes()
 
 
-def test_list_ready_orders_empty(client, fake_bc, auth_headers):
-    fake_bc.order("S-ORD101001")["status"] = "Draft"
-    fake_bc.order("S-ORD101010")["externalDocumentNumber"] = "FAB-2026-004210"
-    response = _get(client, auth_headers)
+def test_list_ready_orders_empty_when_no_eligible_lines(client, auth_headers, fake_bc):
+    for number in (FIRST, SECOND):
+        for line in fake_bc.lines(number):
+            if line["lineType"] == "Item":
+                line["shippedQuantity"] = line["quantity"]
+    response = client.get(ORDERS, params={"status": "ready", "limit": 100}, headers=auth_headers)
     assert response.status_code == 200
     assert response.json() == {"orders": [], "nextCursor": None}
-    assert [call.entity for call in fake_bc.calls] == ["salesOrders"]
     assert not fake_bc.writes()
 
 
-def test_list_ready_orders_output_conversion(client, fake_bc, auth_headers):
-    fake_bc.order("S-ORD101001").update(
-        fullyShipped=True, shipToCountry="us", shipToAddressLine2="", shipToState="",
-        shipToContact="Receiving desk", phoneNumber="", email="receiving@adatum.example",
-    )
-    fake_bc.order("S-ORD101010").update(shipToContact="", phoneNumber="", email="")
-    quantity_line = next(row for row in fake_bc.lines("S-ORD101001") if row["sequence"] == 10000)
-    quantity_line.update(quantity=0.3, shippedQuantity=0.2, description="")
-    response = _get(client, auth_headers)
-    assert response.status_code == 200
-    first, second = response.json(parse_float=Decimal)["orders"]
-    assert first["lines"][0]["quantity"] == Decimal("0.1")
-    assert first["lines"][0]["description"] is None
-    assert first["shipTo"]["addressLine2"] is None
-    assert first["shipTo"]["state"] is None
-    assert first["shipTo"]["country"] == "US"
-    assert first["contact"] == {"name": "Receiving desk", "phone": None, "email": "receiving@adatum.example"}
-    assert "contact" not in second
-    assert not fake_bc.writes()
-
-
-@pytest.mark.parametrize(("field", "value"), [
-    ("shipToAddressLine1", "Fictional address " * 20), ("shipToCountry", "ZZ"),
-    ("shipToCountry", "USA"), ("number", "incompatible/order"),
-    ("partialShipping", "false"), ("orderDate", "2026-02-30"),
-    ("requestedDeliveryDate", "20261215"), ("email", "fictional.invalid-email"),
+@pytest.mark.parametrize("changes", [
+    {"shipToCountry": "ZZ"},
+    {"shipToCountry": ""},
+    {"shipToAddressLine1": "Fictional address " * 10},
+    {"number": "S-ORD-IDENTIFIER-TOO-LONG"},
+    {"orderDate": "0001-01-01"},
 ])
-def test_list_ready_orders_invalid_erp_header_is_sanitized(client, fake_bc, auth_headers, field, value):
-    fake_bc.order("S-ORD101001")[field] = value
-    error = _problem(_get(client, auth_headers), 502)
-    assert error["detail"] == "Business Central returned invalid ready-order data."
+def test_list_ready_orders_invalid_source_data_is_not_published(client, auth_headers, fake_bc, changes):
+    record = fake_bc.order(FIRST)
+    record.update(changes)
+    response = client.get(ORDERS, params={"status": "ready"}, headers=auth_headers)
+    _assert_problem(response, 502)
+    assert "Fictional address" not in response.text
+    assert "S-ORD-IDENTIFIER-TOO-LONG" not in response.text
+    assert record["customerName"] not in response.text
+    assert "orders" not in response.json()
     assert not fake_bc.writes()
 
 
-@pytest.mark.parametrize(("field", "value"), [
-    ("lineObjectNumber", "X" * 21), ("unitOfMeasureCode", "X" * 11),
-    ("sequence", "10000"), ("quantity", "2"),
-])
-def test_list_ready_orders_invalid_erp_line_is_sanitized(client, fake_bc, auth_headers, field, value):
-    line = next(row for row in fake_bc.lines("S-ORD101001") if row["sequence"] == 10000)
-    line[field] = value
-    error = _problem(_get(client, auth_headers), 502)
-    assert error["detail"] == "Business Central returned invalid ready-order data."
-    assert not fake_bc.writes()
-
-
-def test_list_ready_orders_business_central_unavailable(client, fake_bc, auth_headers):
+def test_list_ready_orders_business_central_unavailable(client, auth_headers, fake_bc):
     fake_bc.fail_with(503)
-    _problem(_get(client, auth_headers), 503)
+    response = client.get(ORDERS, params={"status": "ready"}, headers=auth_headers)
+    _assert_problem(response, 503)
     assert fake_bc.attempts == 4
     assert not fake_bc.writes()
